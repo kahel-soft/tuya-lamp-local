@@ -505,3 +505,183 @@ async def test_type_a_lamp_with_legacy_type_b_options():
     assert len(sent_payloads[-1]["5"]) == 14
     assert "24" not in sent_payloads[-1]
 
+
+@pytest.mark.asyncio
+async def test_type_b_rgb_only_wall_washer_without_dp22_dp23():
+    """Verify single-channel Type B RGB lamp without DP 22/23 does not synthesize color_temp or DP 22."""
+    from homeassistant.components.light import ColorMode
+
+    entry = MagicMock()
+    entry.title = "Wandlicht"
+    entry.options = {}
+    entry.data = {
+        "host": "192.168.178.192",
+        "device_id": "bf50293786043fdd16vjqr",
+        "local_key": "dummy_key_16_char",
+        "protocol_version": "3.5",
+        "category": "dj",
+    }
+
+    coord = TuyaLampCoordinator(MagicMock(), entry)
+    coord._detect_datapoint_layout({
+        "20": False,
+        "21": "colour",
+        "24": "001f029403e8",
+        "26": 0,
+        "34": False,
+    })
+
+    assert coord.is_light is True
+    assert coord.dp_power == "20"
+    assert coord.dp_mode == "21"
+    assert coord.dp_brightness is None
+    assert coord.dp_color_temp is None
+    assert coord.dp_color == "24"
+    assert coord.has_color_temp is False
+    assert coord.has_physical_brightness is False
+    assert coord.has_color is True
+    assert coord.has_brightness is True
+
+    sent_payloads = []
+    async def mock_send_dps(payload):
+        sent_payloads.append(payload)
+        coord.data["dps"].update(payload)
+    coord.async_send_dps = mock_send_dps
+    coord.data = {"dps": {"20": True, "21": "colour", "24": "001f029403e8"}}
+
+    light = TuyaLocalLight(coord, entry)
+    assert ColorMode.COLOR_TEMP not in light.supported_color_modes
+    assert ColorMode.HS in light.supported_color_modes
+
+    # 1. White command routes through DP 24, never DP 22
+    await light.async_turn_on(white=200)
+    assert "22" not in sent_payloads[-1]
+    assert "24" in sent_payloads[-1]
+
+    # 2. Brightness-only command right after white still routes through DP 24, never DP 22
+    await light.async_turn_on(brightness=150)
+    assert "22" not in sent_payloads[-1]
+    assert "24" in sent_payloads[-1]
+
+    # 3. Direct color_temp_kelvin fallback converts to HS on DP 24 without DP 22/23
+    await light.async_turn_on(color_temp_kelvin=2700, brightness=100)
+    assert "22" not in sent_payloads[-1]
+    assert "23" not in sent_payloads[-1]
+    assert sent_payloads[-1]["21"] == "colour"
+    assert "24" in sent_payloads[-1]
+
+
+@pytest.mark.asyncio
+async def test_standby_type_b_redetects_when_feature_dps_arrive():
+    """Standby Type B device reporting only DP 20 updates its capabilities once feature DPs arrive."""
+    import asyncio
+
+    hass = MagicMock()
+    loop = asyncio.get_running_loop()
+    async def run_exec(fn, *args):
+        return fn(*args)
+    hass.async_add_executor_job = run_exec
+
+    entry = MagicMock()
+    entry.title = "Wandlicht"
+    entry.options = {}
+    entry.data = {
+        "host": "192.168.178.192",
+        "device_id": "bf50293786043fdd16vjqr",
+        "local_key": "dummy_key_16_char",
+        "category": "dj",
+    }
+
+    coord = TuyaLampCoordinator(hass, entry)
+    responses = [
+        {"dps": {"20": False}},
+        {"dps": {"20": True, "21": "colour", "24": "001f029403e8"}},
+    ]
+    coord._sync_fetch_status = lambda: responses.pop(0)
+
+    coord.data = await coord._async_update_data()
+    assert coord.has_color_temp is True  # initial standby fallback
+
+    coord.data = await coord._async_update_data()
+    assert coord.has_color_temp is False
+    assert coord.dp_brightness is None
+    assert coord.dp_color_temp is None
+
+
+@pytest.mark.asyncio
+async def test_async_send_dps_coalesces_bursts_and_white_fallback():
+    """Concurrent slider bursts coalesce to latest DPs and unsupported MODE_WHITE self-heals."""
+    import asyncio
+    import threading
+    import time
+
+    hass = MagicMock()
+    loop = asyncio.get_running_loop()
+    async def run_exec(fn, *args):
+        return await loop.run_in_executor(None, fn, *args)
+    hass.async_add_executor_job = run_exec
+
+    entry = MagicMock()
+    entry.title = "Wandlicht"
+    entry.options = {}
+    entry.data = {
+        "host": "192.168.178.192",
+        "device_id": "bf50293786043fdd16vjqr",
+        "local_key": "dummy_key_16_char",
+        "category": "dj",
+    }
+
+    coord = TuyaLampCoordinator(hass, entry)
+    coord.async_set_updated_data = lambda d: setattr(coord, "data", d)
+    coord.data = {"dps": {"20": True, "21": "colour", "24": "001f029403e8"}}
+    coord._detect_datapoint_layout(coord.data["dps"])
+
+    sent_batches = []
+    first_call_entered = threading.Event()
+    release_first_call = threading.Event()
+
+    def fake_send(payload):
+        sent_batches.append(dict(payload))
+        if len(sent_batches) == 1:
+            first_call_entered.set()
+            release_first_call.wait(timeout=2)
+        return {"dps": payload}
+
+    coord._sync_send_dps = fake_send
+
+    # Launch call 1, wait until it is in flight, then queue 4 rapid updates
+    t1 = asyncio.create_task(coord.async_send_dps({"24": "000003e80064"}))
+    while not first_call_entered.is_set():
+        await asyncio.sleep(0.005)
+
+    t2 = asyncio.create_task(coord.async_send_dps({"24": "000003e80100"}))
+    t3 = asyncio.create_task(coord.async_send_dps({"24": "000003e80200"}))
+    t4 = asyncio.create_task(coord.async_send_dps({"24": "000003e80300"}))
+    t5 = asyncio.create_task(coord.async_send_dps({"24": "000003e803e8"}))
+    await asyncio.sleep(0.01)
+    release_first_call.set()
+
+    await asyncio.gather(t1, t2, t3, t4, t5)
+
+    # 5 calls must have executed in only 2 batches (first + coalesced latest)
+    assert len(sent_batches) == 2
+    assert sent_batches[0] == {"24": "000003e80064"}
+    assert sent_batches[1] == {"24": "000003e803e8"}
+
+    # Test unsupported MODE_WHITE self-healing fallback
+    white_batches = []
+    def fake_send_white(payload):
+        white_batches.append(dict(payload))
+        if payload.get("21") == "white":
+            return None
+        return {"dps": payload}
+
+    coord._sync_send_dps = fake_send_white
+    coord._sync_fetch_status = lambda: {"dps": {"20": True, "21": "colour", "24": "000003e803e8"}}
+
+    await coord.async_send_dps({"20": True, "21": "white"})
+    assert coord.supports_white_mode is False
+    assert coord.data["dps"]["21"] == "colour"
+    assert any(b.get("21") == "colour" and "24" in b for b in white_batches)
+
+

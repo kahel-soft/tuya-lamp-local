@@ -322,6 +322,7 @@ def _validate_connection(data: dict[str, Any]) -> tuple[bool, str | None, dict[s
 
     last_error = None
     for version in versions_to_try:
+        device = None
         try:
             device = tinytuya.BulbDevice(
                 dev_id=device_id,
@@ -329,7 +330,9 @@ def _validate_connection(data: dict[str, Any]) -> tuple[bool, str | None, dict[s
                 local_key=local_key,
                 version=version,
             )
-            device.set_socketTimeout(3)
+            device.set_socketTimeout(2.5)
+            device.set_socketRetryLimit(1)
+            device.set_socketRetryDelay(0.2)
             status = device.status()
 
             if isinstance(status, dict) and "dps" in status:
@@ -338,6 +341,12 @@ def _validate_connection(data: dict[str, Any]) -> tuple[bool, str | None, dict[s
                 last_error = status["Error"]
         except Exception as err:
             last_error = str(err)
+        finally:
+            if device is not None:
+                try:
+                    device.close()
+                except Exception:
+                    pass
 
     _LOGGER.warning("Connection validation failed for %s (%s): %s", device_id, host, last_error)
     return False, None, None
@@ -1172,23 +1181,23 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
 
         current_power = opts.get(
             CONF_DP_POWER,
-            data.get(CONF_DP_POWER, coordinator.dp_power if coordinator else "20"),
+            data.get(CONF_DP_POWER, (coordinator.dp_power or "") if coordinator else "20"),
         )
         current_mode = opts.get(
             CONF_DP_MODE,
-            data.get(CONF_DP_MODE, coordinator.dp_mode if coordinator else "21"),
+            data.get(CONF_DP_MODE, (coordinator.dp_mode or "") if coordinator else "21"),
         )
 
         current_bright = opts.get(
             CONF_DP_BRIGHTNESS,
-            data.get(CONF_DP_BRIGHTNESS, coordinator.dp_brightness if coordinator else "22"),
+            data.get(CONF_DP_BRIGHTNESS, (coordinator.dp_brightness or "") if coordinator else "22"),
         )
         current_bright_min = opts.get(CONF_BRIGHTNESS_MIN, data.get(CONF_BRIGHTNESS_MIN, DEFAULT_BRIGHTNESS_MIN))
         current_bright_max = opts.get(CONF_BRIGHTNESS_MAX, data.get(CONF_BRIGHTNESS_MAX, DEFAULT_BRIGHTNESS_MAX))
 
         current_temp = opts.get(
             CONF_DP_COLOR_TEMP,
-            data.get(CONF_DP_COLOR_TEMP, coordinator.dp_color_temp if coordinator else "23"),
+            data.get(CONF_DP_COLOR_TEMP, (coordinator.dp_color_temp or "") if coordinator else "23"),
         )
         current_temp_min = opts.get(CONF_COLOR_TEMP_MIN, data.get(CONF_COLOR_TEMP_MIN, DEFAULT_COLOR_TEMP_MIN))
         current_temp_max = opts.get(CONF_COLOR_TEMP_MAX, data.get(CONF_COLOR_TEMP_MAX, DEFAULT_COLOR_TEMP_MAX))
@@ -1199,7 +1208,7 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
 
         current_color = opts.get(
             CONF_DP_COLOR,
-            data.get(CONF_DP_COLOR, coordinator.dp_color if coordinator else "24"),
+            data.get(CONF_DP_COLOR, (coordinator.dp_color or "") if coordinator else "24"),
         )
         current_color_type = opts.get(CONF_COLOR_TYPE, data.get(CONF_COLOR_TYPE, COLOR_TYPE_HSV_HEX_12))
 

@@ -26,19 +26,21 @@ from .const import (
     DOMAIN,
     MODE_COLOUR,
     MODE_WHITE,
+    encode_hs_color,
     ha_brightness_to_tuya,
     ha_hs_to_rgb,
     ha_hs_to_tuya_hex,
+    ha_hs_to_tuya_hex_14,
+    ha_kelvin_to_hs,
     ha_kelvin_to_tuya,
     ha_rgb_to_hs,
     ha_rgb_to_tuya_hex,
     to_bool,
     tuya_brightness_to_ha,
-    tuya_hex_to_ha_hs,
     tuya_hex_14_to_ha_hs,
+    tuya_hex_to_ha_hs,
     tuya_hex_to_ha_rgb,
     tuya_to_ha_kelvin,
-    ha_hs_to_tuya_hex_14,
 )
 from .coordinator import TuyaLampCoordinator
 
@@ -173,7 +175,10 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
 
             if self.coordinator.has_color_temp:
                 modes.add(ColorMode.COLOR_TEMP)
-            elif self.coordinator.has_brightness or self.coordinator.dp_mode:
+            elif (
+                self.coordinator.has_physical_brightness
+                or (self.coordinator.dp_mode and self.coordinator.supports_white_mode)
+            ):
                 modes.add(ColorMode.WHITE)
 
         elif self.coordinator.has_color_temp:
@@ -336,7 +341,11 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
 
         has_physical_bright_dp = bool(
             self.coordinator.dp_brightness
-            and (self._get_dp(self.coordinator.dp_brightness) is not None or self.coordinator.custom_dp_brightness or not self.coordinator.has_aux_light)
+            and (
+                self._get_dp(self.coordinator.dp_brightness) is not None
+                or self.coordinator.custom_dp_brightness
+                or self.coordinator.has_physical_brightness
+            )
         )
 
         # Handle Dedicated White Mode (ATTR_WHITE)
@@ -348,9 +357,17 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
                     min_tuya=self.coordinator.brightness_min,
                     max_tuya=self.coordinator.brightness_max,
                 )
+                if self.coordinator.dp_mode:
+                    payload[self.coordinator.dp_mode] = MODE_WHITE
             elif self.coordinator.has_color and self.coordinator.color_type != COLOR_TYPE_RGB_HEX_6:
-                payload[self.coordinator.dp_color] = ha_hs_to_tuya_hex((0.0, 0.0), brightness_ha=white_bright)
-            if self.coordinator.dp_mode:
+                payload[self.coordinator.dp_color] = encode_hs_color(
+                    (0.0, 0.0), brightness_ha=white_bright, color_type=self.coordinator.color_type
+                )
+                if self.coordinator.dp_mode:
+                    payload[self.coordinator.dp_mode] = (
+                        MODE_WHITE if self.coordinator.supports_white_mode else MODE_COLOUR
+                    )
+            elif self.coordinator.dp_mode:
                 payload[self.coordinator.dp_mode] = MODE_WHITE
 
         # Handle Color (RGB)
@@ -366,18 +383,18 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
                         max_tuya=self.coordinator.brightness_max,
                     )
                 else:
-                    payload[self.coordinator.dp_color] = ha_hs_to_tuya_hex((0.0, 0.0), brightness_ha=bright)
+                    payload[self.coordinator.dp_color] = encode_hs_color(
+                        (0.0, 0.0), brightness_ha=bright, color_type=self.coordinator.color_type
+                    )
                 if self.coordinator.dp_mode:
                     payload[self.coordinator.dp_mode] = MODE_WHITE
             else:
                 if self.coordinator.color_type == COLOR_TYPE_RGB_HEX_6:
                     hex_str = ha_rgb_to_tuya_hex(rgb)
-                elif self.coordinator.color_type == COLOR_TYPE_RGBHSV_HEX_14:
-                    hs = ha_rgb_to_hs(rgb)
-                    hex_str = ha_hs_to_tuya_hex_14(hs, brightness_ha=bright)
                 else:
-                    hs = ha_rgb_to_hs(rgb)
-                    hex_str = ha_hs_to_tuya_hex(hs, brightness_ha=bright)
+                    hex_str = encode_hs_color(
+                        ha_rgb_to_hs(rgb), brightness_ha=bright, color_type=self.coordinator.color_type
+                    )
                 payload[self.coordinator.dp_color] = hex_str
                 if self.coordinator.dp_mode:
                     payload[self.coordinator.dp_mode] = MODE_COLOUR
@@ -395,23 +412,20 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
                         max_tuya=self.coordinator.brightness_max,
                     )
                 else:
-                    payload[self.coordinator.dp_color] = ha_hs_to_tuya_hex((0.0, 0.0), brightness_ha=bright)
+                    payload[self.coordinator.dp_color] = encode_hs_color(
+                        (0.0, 0.0), brightness_ha=bright, color_type=self.coordinator.color_type
+                    )
                 if self.coordinator.dp_mode:
                     payload[self.coordinator.dp_mode] = MODE_WHITE
             else:
-                if self.coordinator.color_type == COLOR_TYPE_RGB_HEX_6:
-                    rgb = ha_hs_to_rgb(hs, brightness_ha=bright)
-                    hex_str = ha_rgb_to_tuya_hex(rgb)
-                elif self.coordinator.color_type == COLOR_TYPE_RGBHSV_HEX_14:
-                    hex_str = ha_hs_to_tuya_hex_14(hs, brightness_ha=bright)
-                else:
-                    hex_str = ha_hs_to_tuya_hex(hs, brightness_ha=bright)
-                payload[self.coordinator.dp_color] = hex_str
+                payload[self.coordinator.dp_color] = encode_hs_color(
+                    hs, brightness_ha=bright, color_type=self.coordinator.color_type
+                )
                 if self.coordinator.dp_mode:
                     payload[self.coordinator.dp_mode] = MODE_COLOUR
 
         # Handle Color Temperature (Kelvin)
-        elif ATTR_COLOR_TEMP_KELVIN in kwargs and self.coordinator.has_color_temp:
+        elif ATTR_COLOR_TEMP_KELVIN in kwargs and self.coordinator.has_color_temp and self.coordinator.dp_color_temp:
             kelvin = kwargs[ATTR_COLOR_TEMP_KELVIN]
             tuya_temp = ha_kelvin_to_tuya(
                 kelvin,
@@ -425,13 +439,23 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
             if self.coordinator.dp_mode:
                 payload[self.coordinator.dp_mode] = MODE_WHITE
 
-            if ATTR_BRIGHTNESS in kwargs and self.coordinator.has_brightness:
+            if ATTR_BRIGHTNESS in kwargs and has_physical_bright_dp:
                 bright = kwargs[ATTR_BRIGHTNESS]
                 payload[self.coordinator.dp_brightness] = ha_brightness_to_tuya(
                     bright,
                     min_tuya=self.coordinator.brightness_min,
                     max_tuya=self.coordinator.brightness_max,
                 )
+
+        # Fallback: Color Temperature requested on an RGB-only lamp without DP 23
+        elif ATTR_COLOR_TEMP_KELVIN in kwargs and self.coordinator.has_color and self.coordinator.dp_color:
+            hs = ha_kelvin_to_hs(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            bright = kwargs.get(ATTR_BRIGHTNESS, self.brightness or 255)
+            payload[self.coordinator.dp_color] = encode_hs_color(
+                hs, brightness_ha=bright, color_type=self.coordinator.color_type
+            )
+            if self.coordinator.dp_mode:
+                payload[self.coordinator.dp_mode] = MODE_COLOUR
 
         # Handle Brightness only
         elif ATTR_BRIGHTNESS in kwargs:
@@ -440,11 +464,9 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
 
             if current_tuya_mode == MODE_COLOUR and self.coordinator.has_color and self.coordinator.color_type != COLOR_TYPE_RGB_HEX_6:
                 active_hs = self.hs_color or (0.0, 0.0)
-                if self.coordinator.color_type == COLOR_TYPE_RGBHSV_HEX_14:
-                    hex_str = ha_hs_to_tuya_hex_14(active_hs, brightness_ha=bright)
-                else:
-                    hex_str = ha_hs_to_tuya_hex(active_hs, brightness_ha=bright)
-                payload[self.coordinator.dp_color] = hex_str
+                payload[self.coordinator.dp_color] = encode_hs_color(
+                    active_hs, brightness_ha=bright, color_type=self.coordinator.color_type
+                )
                 if self.coordinator.dp_mode:
                     payload[self.coordinator.dp_mode] = MODE_COLOUR
             elif has_physical_bright_dp:
@@ -457,7 +479,11 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
                     payload[self.coordinator.dp_mode] = MODE_WHITE
             elif self.coordinator.has_color and self.coordinator.color_type != COLOR_TYPE_RGB_HEX_6:
                 active_hs = self.hs_color or (0.0, 0.0)
-                payload[self.coordinator.dp_color] = ha_hs_to_tuya_hex(active_hs, brightness_ha=bright)
+                payload[self.coordinator.dp_color] = encode_hs_color(
+                    active_hs, brightness_ha=bright, color_type=self.coordinator.color_type
+                )
+                if self.coordinator.dp_mode and not self.coordinator.supports_white_mode:
+                    payload[self.coordinator.dp_mode] = MODE_COLOUR
 
         await self.coordinator.async_send_dps(payload)
 

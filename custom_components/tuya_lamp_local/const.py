@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import colorsys
 import logging
+import math
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -355,4 +356,32 @@ def tuya_hex_to_ha_rgb(hex_str: str) -> tuple[int, int, int] | None:
         return (r, g, b)
     except (ValueError, IndexError):
         return None
+
+
+def encode_hs_color(
+    hs: tuple[float, float],
+    brightness_ha: int = 255,
+    color_type: str = COLOR_TYPE_HSV_HEX_12,
+) -> str:
+    """Encode Home Assistant HS and brightness into the configured Tuya hex format."""
+    if color_type == COLOR_TYPE_RGB_HEX_6:
+        return ha_rgb_to_tuya_hex(ha_hs_to_rgb(hs, brightness_ha=brightness_ha))
+    if color_type == COLOR_TYPE_RGBHSV_HEX_14:
+        return ha_hs_to_tuya_hex_14(hs, brightness_ha=brightness_ha)
+    return ha_hs_to_tuya_hex(hs, brightness_ha=brightness_ha)
+
+
+def ha_kelvin_to_hs(kelvin: int | float) -> tuple[float, float]:
+    """Approximate Home Assistant HS color from color temperature in Kelvin."""
+    temp = max(1000.0, min(40000.0, float(kelvin))) / 100.0
+    if temp <= 66.0:
+        red = 255.0
+        green = max(0.0, min(255.0, 99.4708025861 * math.log(temp) - 161.1195681661))
+        blue = 0.0 if temp <= 19.0 else max(0.0, min(255.0, 138.5177312231 * math.log(temp - 10.0) - 305.0447927307))
+    else:
+        red = max(0.0, min(255.0, 329.698727446 * ((temp - 60.0) ** -0.1332047592)))
+        green = max(0.0, min(255.0, 288.1221695283 * ((temp - 60.0) ** -0.0755148492)))
+        blue = 255.0
+    return ha_rgb_to_hs((int(round(red)), int(round(green)), int(round(blue))))
+
 
