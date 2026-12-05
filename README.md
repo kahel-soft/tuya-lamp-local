@@ -25,29 +25,26 @@
 
 ## 🌟 Key Features
 
-* **100% Local LAN Control:** Direct communication via TCP port 6668 in your local Wi-Fi. Operates completely independently from the Tuya Cloud — works even during full internet outages.
-* **Multi-Fixture Floor Lamps & Dual-Channel Lights:**
-  * Automatic detection and independent control for multi-light fixtures (e.g. floor lamps with **Main Uplight** and **Base/Sockel Ambient Light**, or ceiling lights with RGB backlight).
+* **100% Local LAN Control with Real-Time Local Push (`local_push`):** Direct communication via TCP port 6668 in your local Wi-Fi with persistent heartbeat & non-blocking push receive loop. Instant updates when toggled physically, plus optional `poll_only` fallback per device. Operates completely independently from the Tuya Cloud — works even during full internet outages.
+* **SmartLife / Tuya App QR-Code Setup (No Developer Account Required):**
+  * Scan a QR code directly inside the Home Assistant setup wizard using the SmartLife/Tuya app to import all devices, `local_key`s, and DP datamodels (`min`/`max`/`scale`) automatically.
+  * The temporary cloud session is discarded immediately after import — runtime control remains 100% local.
+* **Multi-Fixture Floor Lamps, Dual-Channel Lights & Effects:**
+  * Automatic detection and independent control for multi-light fixtures (e.g. floor lamps with **Main Uplight** and **Base/Sockel Ambient Light**).
   * Main light and Base/Auxiliary light are created as **separate Home Assistant entities** (`Main Light` and `Base Light`).
-  * Full support for dedicated **White Mode** (`ColorMode.WHITE`) and Color Mode (`ColorMode.HS` / `ColorMode.RGB`) without data point collisions.
-* **Smart Sockets & Multi-Outlet Power Strips (`switch`):**
+  * Full support for dedicated **White Mode** (`ColorMode.WHITE`), Color Mode (`ColorMode.HS` / `ColorMode.RGB`), and **Scenes / Effects & Music Mode** (`LightEntityFeature.EFFECT`).
+* **Smart Sockets, Multi-Outlet Power Strips & Energy Monitoring (`switch` + `sensor`):**
   * Plugs and power strips (categories `cz`, `pc`) are automatically recognized and registered as **`switch` with device class `outlet`** — not misidentified as lights!
+  * **Automatic Energy Monitoring Sensors:** Detects Power (W, DP 19), Voltage (V, DP 20), Current (mA, DP 18), and Energy (kWh, DP 17) as native Home Assistant Energy-Dashboard-compatible sensors with automatic `updatedps` refresh.
   * **Multi-Outlet Strips (`pc`):** Each outlet (`Socket 1`, `Socket 2`, `USB`) is registered as a separate switch entity under a unified device.
-  * **Relay Protection for Energy Monitoring:** Prevents relay malfunction on power-metering sockets (voltage measurement on DP 20 is ignored; the relay operates safely via DP 1).
-* **Dynamic Entity Registration & Live Rescan:**
-  * When new light channels or socket outlets are detected at runtime, they are **automatically registered without requiring a Home Assistant restart**.
-  * Via **Configure $\rightarrow$ Rescan Device Type, Outlets & Live DPs**, any device can be live-probed and re-synchronized directly over Wi-Fi with one click.
-* **Persistent Local Device Cache & Multi-Select Setup:**
-  * Discovered devices from the *Tuya Local Key* add-on or cloud query are persistently stored in Home Assistant storage (`.storage`).
-  * On subsequent setups, the **`Add Discovered Devices (Cache)`** option appears at the very top — no need to re-query servers or re-paste JSON.
-  * Multi-select support: Add multiple or all discovered lights and sockets simultaneously via checkboxes with 1 click.
-  * Clear visual type tagging in the setup list: **`[💡 Light]`** or **`[🔌 Socket]`**.
-* **Single-Socket Concurrency Lock:**
-  * Prevents Tuya Wi-Fi microcontrollers from locking up via thread-safe socket synchronization and executor offloading.
+* **Automatic Config Entities & State Restore (`select`, `switch`, `RestoreEntity`):**
+  * Automatically exposes device configuration entities when reported (e.g. Power-On Behavior `relay_status`, Status LED `light_mode`, Child Lock `child_lock`, Do-Not-Disturb `do_not_disturb`).
+* **Conservative Auto-DHCP IP Recovery & Zombie Recovery:**
+  * If a device goes offline repeatedly after a router DHCP lease change, an active LAN discovery probe (including UDP port 7000 for v3.4/3.5 devices) verifies the new IP with the stored `local_key` and updates the host automatically.
+* **Diagnostics & Raw DP Services:**
+  * Built-in Home Assistant **Diagnostics** download (with automatic redaction of `local_key`, `device_id`, and `host`) and services (`tuya_lamp_local.set_dp`, `send_dps`, `rescan_device`).
 * **Broad Protocol Support:**
-  * Tuya protocols **3.1, 3.3, 3.4, and 3.5** (including modern AES-GCM and session key handshakes).
-* **Native Home Assistant OS Optimization:**
-  * No external bridges, no Docker sidecars, no Node-RED, no MQTT required. Runs natively inside Home Assistant Core.
+  * Tuya protocols **3.1, 3.2, 3.3, 3.4, 3.5** plus explicit `device22` variants (**3.22, 3.42, 3.52**).
 
 ---
 
@@ -131,29 +128,24 @@ Click **Configure** on any device card in Home Assistant:
 
 ## 🌟 Highlights & Funktionen
 
-* **100 % Lokale Steuerung:** Direkte Kommunikation über TCP Port 6668 im lokalen WLAN. Funktioniert dauerhaft autark – auch bei komplettem Internetausfall.
-* **Multi-Lichtquellen Unterstützung (Dual-Channel):**
-  * Automatische Erkennung und unabhängige Steuerung komplexer Lampen mit getrennten Lichtquellen (z. B. Stehlampen mit **Hauptlicht** und **Sockel/Base-Beleuchtung** oder Deckenleuchten mit indirektem Backlight).
-  * Beide Lichtquellen werden als eigenständige Entitäten (`Hauptlicht` und `Sockel`) angelegt und lassen sich unabhängig schalten, dimmen oder einfärben.
-  * Vollwertige Unterstützung für **Weißmodus** (`ColorMode.WHITE`) und Farbmodus (`ColorMode.HS` / `ColorMode.RGB`) ohne Datenpunkt-Kollisionen.
-* **Smarte Steckdosen & Mehrfachleisten (`switch`):**
-  * Sockets und Zwischenstecker (Kategorie `cz`, `pc`) werden automatisch erkannt und als **`switch` mit Geräteklasse `outlet`** angelegt – **nicht fälschlicherweise als Lampe!**
-  * **Mehrfachsteckdosen (`pc`):** Jede Steckdose (`Steckdose 1`, `Steckdose 2`, `USB`) wird als separater Schalter unter einem gemeinsamen Gerät bereitgestellt.
-  * **Relais-Schutz bei Strommessung:** Verhindert Fehlsteuerungen bei Steckdosen mit Energy Monitoring (Spannungswert auf DP 20 wird ignoriert, Relais sauber über DP 1 geschaltet).
-* **Dynamische Erkennung & Live-Rescan:**
-  * Erkennt das Plugin beim Polling oder nach dem Einschalten neue Lichtkanäle oder Schalter, werden diese **zur Laufzeit ohne Home Assistant Neustart automatisch nachgetragen**.
-  * Über **Konfigurieren $\rightarrow$ Gerätetyp, Steckdosen & Live-DPs neu scannen** kann jedes Gerät jederzeit per Mausklick live im Netzwerk abgefragt und synchronisiert werden.
-* **Gerätelisten-Cache & Mehrfachauswahl (Multi-Select):**
-  * Einmal gefundene Geräte werden dauerhaft lokal im Home Assistant Speicher (`.storage`) gemerkt.
-  * Beim nächsten Klick steht die Option **`Gefundene Geräte hinzufügen`** sofort ganz oben – ohne erneute Serverabfrage oder erneutes JSON-Kopieren!
-  * Mehrfachauswahl per Checkboxen: Mehrere oder alle Lampen/Steckdosen können mit einem einzigen Klick gleichzeitig hinzugefügt werden.
-  * Übersichtliche Typ-Vorschau in der Liste: direkt mit **`[💡 Lampe]`** oder **`[🔌 Steckdose]`** gekennzeichnet.
-* **Single-Socket Lock & Schutz:**
-  * Verhindert das Einfrieren der Tuya-WLAN-Chips durch thread-sichere Socket-Verwaltung und synchrone Entkopplung im Home Assistant Executor.
+* **100 % Lokale Steuerung mit Echtzeit Local Push (`local_push`):** Direkte Kommunikation über TCP Port 6668 mit persistentem Heartbeat und Push-Empfang – sofortige Status-Updates auch beim Schalten am physischen Taster (inkl. optionalem `poll_only`-Modus pro Gerät). Funktioniert dauerhaft autark ohne Internet.
+* **SmartLife / Tuya App QR-Code-Einrichtung (ohne Developer-Account):**
+  * Einfach im Einrichtungsassistenten per SmartLife-/Tuya-App einen QR-Code scannen – alle Geräte, `local_key`s und DP-Datenmodelle (`min`/`max`/`scale`) werden automatisch geladen.
+  * Der temporäre Cloud-Token wird sofort wieder verworfen – der Betrieb bleibt zu 100 % lokal.
+* **Multi-Lichtquellen (Dual-Channel) & Szenen-Effekte:**
+  * Automatische Erkennung und unabhängige Steuerung von Stehlampen mit **Hauptlicht** und **Sockel/Base-Beleuchtung**.
+  * Echter Weißmodus (`ColorMode.WHITE`), Farbmodus (`ColorMode.HS` / `ColorMode.RGB`) sowie **Szenen / Effekte & Musikmodus** (`LightEntityFeature.EFFECT`) für beide Lichtquellen.
+* **Smarte Steckdosen, Mehrfachleisten & Strommessung (`switch` + `sensor`):**
+  * Steckdosen und Mehrfachleisten (`cz`, `pc`) werden automatisch als `switch` (`outlet`) angelegt – inklusive separater Entitäten pro Steckdose (`Steckdose 1`, `Steckdose 2`, `USB`).
+  * **Automatische Strommessungs-Sensoren:** Erkennt Leistung (W, DP 19), Spannung (V, DP 20), Strom (mA, DP 18) und Energie (kWh, DP 17) automatisch als Energy-Dashboard-kompatible Sensoren inkl. `updatedps`-Refresh.
+* **Automatische Konfigurations-Entitäten & State-Restore (`select`, `switch`):**
+  * Legt erkannte Zusatzfunktionen als `EntityCategory.CONFIG` an (z. B. Einschaltverhalten `relay_status`, Status-LED `light_mode`, Kindersicherung `child_lock`, Nicht stören `do_not_disturb`).
+* **Konservative Auto-DHCP-IP-Recovery & Zombie-Recovery:**
+  * Ändert sich die IP-Adresse eines Geräts nach einem Router-Neustart, sucht die aktive LAN-Discovery (inkl. UDP Port 7000 für v3.4/3.5) nach 3 Fehlversuchen automatisch die neue IP, verifiziert sie per `local_key` und aktualisiert die Konfiguration.
+* **Diagnose & Services:**
+  * Home Assistant **Diagnose-Download** (mit automatischer Maskierung von `local_key`, `device_id`, `host`) sowie Services `tuya_lamp_local.set_dp`, `send_dps` und `rescan_device`.
 * **Breite Protokoll-Unterstützung:**
-  * Unterstützt die Tuya-Protokollversionen **3.1, 3.3, 3.4 und 3.5** (inkl. modernem AES-GCM und Session-Key Handshake).
-* **Optimiert für Home Assistant Green (HOAS):**
-  * Keine externe Bridge, kein Docker-Sidecar, kein Node-RED oder MQTT nötig. Läuft direkt nativ im Core-Container.
+  * Tuya-Protokollversionen **3.1, 3.2, 3.3, 3.4, 3.5** sowie explizite `device22`-Varianten (**3.22, 3.42, 3.52**).
 
 ---
 
@@ -178,6 +170,7 @@ Navigiere in Home Assistant zu **Einstellungen $\rightarrow$ Geräte & Dienste $
 
 Wähle deine bevorzugte Einrichtungsmethode:
 * **Gefundene Geräte hinzufügen (Cache):** Schnellauswahl bereits abgefragter Geräte ohne neue Abfrage.
+* **SmartLife / Tuya App (QR-Code):** Empfohlene Methode – QR-Code mit der App scannen (kein Developer-Account nötig, Token wird nach dem Import verworfen).
 * **Tuya Local Key Add-on (Server-URL):** Direkter Abruf über `http://localhost:8000`.
 * **Raw JSON einfügen:** Kopierten JSON-Text aus dem Add-on einfügen (lokale IP wird automatisch ermittelt).
 * **Tuya IoT Developer Cloud:** Direkte Abfrage über iot.tuya.com Zugangsdaten.
@@ -188,9 +181,9 @@ Wähle deine bevorzugte Einrichtungsmethode:
 ## 🎛️ Konfiguration & Nachträgliche Anpassung (Options Flow)
 
 Über **Konfigurieren** auf der Gerätekarte stehen folgende Funktionen bereit:
-1. **Gerätetyp, Steckdosen & Live-DPs neu scannen:** Führt eine Live-Abfrage im WLAN durch und registriert neu gefundene Kanäle (z. B. Sockel-Licht) sofort.
-2. **Netzwerk & Verbindung:** IP-Adresse, Local Key, Protokollversion (`auto`, `3.3`, `3.4`, `3.5`, `3.1`) und Abfrageintervall bearbeiten.
-3. **Datenpunkte & Grenzwerte:** Manuelle DP-Zuweisung, Dimm- und Kelvin-Grenzwerte, Farb-Codierung und Sockel-Licht DPs (Power 102, Helligkeit 103, Farbe 105, Modus 106).
+1. **Gerätetyp, Steckdosen, Sensoren & Live-DPs neu scannen:** Führt eine Live-Abfrage im WLAN durch und registriert neu gefundene Kanäle (z. B. Sockel-Licht oder Energiesensoren) sofort.
+2. **Netzwerk & Verbindung:** IP-Adresse, Local Key, Protokollversion (`auto`, `3.3`, `3.4`, `3.5`, `3.1`, `3.2`, `3.22`, `3.42`, `3.52`), Local-Push / `poll_only`-Modus, Abfrageintervall und Reset-DPs (Zombie-Recovery) bearbeiten.
+3. **Datenpunkte & Grenzwerte:** Manuelle DP-Zuweisung, Dimm- und Kelvin-Grenzwerte, Farb-Codierung, Szenen-DPs (25/107), Sockel-Licht DPs (102–107) und Sensor-Skalierungen (W, V, mA, kWh).
 
 ---
 
@@ -210,14 +203,20 @@ Das Skript fragt IP, ID und Key ab, testet automatisch die Protokollversionen (3
 
 ```
 custom_components/tuya_lamp_local/
-├── __init__.py           # Setup & Plattform-Lifecycle (Multi-Platform: light & switch)
-├── manifest.json         # Metadaten, PyPI-Abhängigkeit (tinytuya) & Version
-├── const.py              # DP-Definitionen, Farbraum-Konverter & Gerätekategorien
-├── coordinator.py        # DataUpdateCoordinator (Socket-Lock, Auto-Detection & Dual Channel)
-├── light.py              # Light-Plattform (Hauptlicht & Sockellicht mit Weiß-/Farbmodus)
-├── switch.py             # Switch-Plattform (Steckdosen, Zwischenstecker & Mehrfachleisten)
+├── __init__.py           # Setup, Lifecycle (light, switch, sensor, select) & Services
+├── manifest.json         # Metadaten, PyPI-Abhängigkeiten (tinytuya, tuya-device-sharing-sdk) & v2.0.0
+├── const.py              # DP-Definitionen, Szenen-Presets, Farbraum-Konverter & Protokoll-Parser
+├── coordinator.py        # Hybrid Local-Push Coordinator (Socket-Lock, Coalescing, Auto-Detection)
+├── cloud_qr.py           # Temporärer SmartLife/Tuya QR-Code-Login & Datenmodell-Import
+├── discovery.py          # Konservative Auto-DHCP-IP-Recovery (UDP Port 7000 + Verifikation)
+├── light.py              # Light-Plattform (Hauptlicht & Sockel, Weiß-/Farbmodus, Effekte, Restore)
+├── switch.py             # Switch-Plattform (Steckdosen, Leisten, Config-Switches & Restore)
+├── sensor.py             # Sensor-Plattform (Leistung W, Spannung V, Strom mA, Energie kWh)
+├── select.py             # Select-Plattform (Einschaltverhalten relay_status, Status-LED light_mode)
+├── diagnostics.py        # Home Assistant Diagnose-Export mit automatischer Redaction
+├── services.yaml         # HA-Services (set_dp, send_dps, rescan_device)
 ├── icons.json            # MDI-Icon-Definitionen
-├── config_flow.py        # UI-Konfigurationsassistent (Discovery, Cache, Multi-Select, Options)
+├── config_flow.py        # UI-Assistent (QR-Login, Cache, Add-on, JSON, Cloud, Multi-Select, Options)
 ├── strings.json          # Basistexte (Englisch)
 ├── brand/                # Brand Icons (icon.png, logo.png)
 └── translations/

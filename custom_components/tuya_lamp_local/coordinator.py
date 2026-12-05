@@ -1,18 +1,21 @@
-"""DataUpdateCoordinator for managing Tuya local lamp connection and state."""
+"""DataUpdateCoordinator for managing Tuya local device connection, push updates, and state."""
 from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import json
 import logging
 import select
 import socket
-from typing import Any
+import time
+from typing import Any, Callable
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 import tinytuya
 
 from .const import (
+    AUTO_PROTOCOL_CANDIDATES,
     CATEGORY_LIGHTS,
     CATEGORY_SOCKETS,
     COLOR_TYPE_HSV_HEX_12,
@@ -27,6 +30,8 @@ from .const import (
     CONF_COLOR_TEMP_MIN,
     CONF_COLOR_TEMP_REVERSE,
     CONF_COLOR_TYPE,
+    CONF_CURRENT_SCALE,
+    CONF_DATAMODEL,
     CONF_DEVICE_ID,
     CONF_DEVICE_TYPE,
     CONF_DP_AUX_BRIGHTNESS,
@@ -34,27 +39,39 @@ from .const import (
     CONF_DP_AUX_COLOR_TEMP,
     CONF_DP_AUX_MODE,
     CONF_DP_AUX_POWER,
+    CONF_DP_AUX_SCENE,
     CONF_DP_BRIGHTNESS,
     CONF_DP_COLOR,
     CONF_DP_COLOR_TEMP,
-    CONF_DP_MAIN_POWER,
     CONF_DP_MODE,
     CONF_DP_POWER,
+    CONF_DP_SCENE,
+    CONF_ENERGY_SCALE,
     CONF_HOST,
     CONF_LOCAL_KEY,
     CONF_MAX_KELVIN,
     CONF_MIN_KELVIN,
     CONF_POLL_INTERVAL,
+    CONF_POLL_ONLY,
+    CONF_POWER_SCALE,
     CONF_PROTOCOL_VERSION,
+    CONF_RESET_DPIDS,
+    CONF_VOLTAGE_SCALE,
     DEFAULT_AUX_BRIGHTNESS_MAX,
     DEFAULT_AUX_BRIGHTNESS_MIN,
     DEFAULT_BRIGHTNESS_MAX,
     DEFAULT_BRIGHTNESS_MIN,
     DEFAULT_COLOR_TEMP_MAX,
     DEFAULT_COLOR_TEMP_MIN,
+    DEFAULT_CURRENT_SCALE,
+    DEFAULT_ENERGY_SCALE,
+    DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_MAX_KELVIN,
     DEFAULT_MIN_KELVIN,
     DEFAULT_POLL_INTERVAL,
+    DEFAULT_POLL_ONLY_INTERVAL,
+    DEFAULT_POWER_SCALE,
+    DEFAULT_VOLTAGE_SCALE,
     DEVICE_TYPE_AUTO,
     DEVICE_TYPE_LIGHT,
     DEVICE_TYPE_SWITCH,
@@ -65,28 +82,64 @@ from .const import (
     DP_AUX_MODE,
     DP_AUX_POWER,
     DP_AUX_SCENE,
+    DP_CHILD_LOCK,
+    DP_CHILD_LOCK_ALT,
+    DP_CURRENT,
+    DP_DO_NOT_DISTURB,
+    DP_ENERGY,
     DP_LEGACY_BRIGHTNESS,
     DP_LEGACY_COLOR,
     DP_LEGACY_COLOR_TEMP,
     DP_LEGACY_MODE,
     DP_LEGACY_POWER,
+    DP_LEGACY_SCENE,
+    DP_LIGHT_MODE,
     DP_MAIN_POWER,
     DP_MODERN_BRIGHTNESS,
     DP_MODERN_COLOR,
     DP_MODERN_COLOR_TEMP,
     DP_MODERN_MODE,
     DP_MODERN_POWER,
+    DP_MODERN_SCENE,
+    DP_POWER,
+    DP_RELAY_STATUS,
+    DP_VOLTAGE,
+    LIGHT_MODE_VALUES,
     MODE_COLOUR,
     MODE_WHITE,
     PROTOCOL_AUTO,
+    RELAY_STATUS_VALUES,
     encode_hs_color,
+    parse_protocol_version,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
+# TinyTuya error codes that indicate a broken/dropped connection
+_DISCONNECT_ERRORS = {"901", "902", "905", "906", "914"}
+_BACKOFF_STEPS = (2.0, 5.0, 15.0, 30.0)
+
+
+def _parse_int_list(raw: Any) -> list[int]:
+    """Parse comma-separated string or iterable into a sorted list of positive integers."""
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        items = raw
+    else:
+        items = str(raw).split(",")
+    result: list[int] = []
+    for item in items:
+        s = str(item).strip()
+        if s.isdigit():
+            val = int(s)
+            if val not in result:
+                result.append(val)
+    return result
+
 
 class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Coordinator to manage Tuya device polling and command execution."""
+    """Coordinator to manage Tuya device push updates, fallback polling, and command execution."""
 
     def __init__(self, hass: HomeAssistant, config_entry) -> None:
         """Initialize the coordinator."""
@@ -99,10 +152,21 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.host: str = opts.get(CONF_HOST, data.get(CONF_HOST, "")).strip()
         self.device_id: str = data.get(CONF_DEVICE_ID, "").strip()
         self.local_key: str = opts.get(CONF_LOCAL_KEY, data.get(CONF_LOCAL_KEY, "")).strip()
-        self.protocol_str: str = opts.get(
-            CONF_PROTOCOL_VERSION, data.get(CONF_PROTOCOL_VERSION, PROTOCOL_AUTO)
+        self.protocol_configured: str = str(
+            opts.get(CONF_PROTOCOL_VERSION, data.get(CONF_PROTOCOL_VERSION, PROTOCOL_AUTO))
+        ).strip()
+        self.protocol_str: str = self.protocol_configured
+        _, self.force_device22 = parse_protocol_version(self.protocol_str)
+
+        self.poll_only: bool = bool(opts.get(CONF_POLL_ONLY, data.get(CONF_POLL_ONLY, False)))
+        default_poll = DEFAULT_POLL_ONLY_INTERVAL if self.poll_only else DEFAULT_POLL_INTERVAL
+        poll_interval: int = int(opts.get(CONF_POLL_INTERVAL, data.get(CONF_POLL_INTERVAL, default_poll)))
+
+        self.reset_dpids: list[int] = _parse_int_list(
+            opts.get(CONF_RESET_DPIDS, data.get(CONF_RESET_DPIDS, ""))
         )
-        poll_interval: int = opts.get(CONF_POLL_INTERVAL, data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL))
+        raw_dm = data.get(CONF_DATAMODEL)
+        self.datamodel: list[dict[str, Any]] = raw_dm if isinstance(raw_dm, list) else []
 
         # User-configured granular DP mappings
         def _parse_dp_opt(raw_val: Any) -> tuple[str | None, bool]:
@@ -127,6 +191,9 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.custom_dp_color, self.disabled_dp_color = _parse_dp_opt(
             opts.get(CONF_DP_COLOR, data.get(CONF_DP_COLOR, ""))
         )
+        self.custom_dp_scene, self.disabled_dp_scene = _parse_dp_opt(
+            opts.get(CONF_DP_SCENE, data.get(CONF_DP_SCENE, ""))
+        )
 
         # User-configured auxiliary / secondary light DP mappings
         user_aux_power = str(opts.get(CONF_DP_AUX_POWER, data.get(CONF_DP_AUX_POWER, ""))).strip()
@@ -134,12 +201,14 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         user_aux_color = str(opts.get(CONF_DP_AUX_COLOR, data.get(CONF_DP_AUX_COLOR, ""))).strip()
         user_aux_mode = str(opts.get(CONF_DP_AUX_MODE, data.get(CONF_DP_AUX_MODE, ""))).strip()
         user_aux_temp = str(opts.get(CONF_DP_AUX_COLOR_TEMP, data.get(CONF_DP_AUX_COLOR_TEMP, ""))).strip()
+        user_aux_scene = str(opts.get(CONF_DP_AUX_SCENE, data.get(CONF_DP_AUX_SCENE, ""))).strip()
 
         self.custom_dp_aux_power = user_aux_power if user_aux_power and user_aux_power != "auto" else None
         self.custom_dp_aux_brightness = user_aux_bright if user_aux_bright and user_aux_bright != "auto" else None
         self.custom_dp_aux_color = user_aux_color if user_aux_color and user_aux_color != "auto" else None
         self.custom_dp_aux_mode = user_aux_mode if user_aux_mode and user_aux_mode != "auto" else None
         self.custom_dp_aux_color_temp = user_aux_temp if user_aux_temp and user_aux_temp != "auto" else None
+        self.custom_dp_aux_scene = user_aux_scene if user_aux_scene and user_aux_scene != "auto" else None
 
         self.aux_brightness_min: int = int(
             opts.get(CONF_AUX_BRIGHTNESS_MIN, data.get(CONF_AUX_BRIGHTNESS_MIN, DEFAULT_AUX_BRIGHTNESS_MIN))
@@ -173,6 +242,21 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             opts.get(CONF_COLOR_TYPE, data.get(CONF_COLOR_TYPE, COLOR_TYPE_HSV_HEX_12))
         )
 
+        # Energy sensor scaling factors
+        self.power_scale: float = float(opts.get(CONF_POWER_SCALE, data.get(CONF_POWER_SCALE, DEFAULT_POWER_SCALE)))
+        self.voltage_scale: float = float(
+            opts.get(CONF_VOLTAGE_SCALE, data.get(CONF_VOLTAGE_SCALE, DEFAULT_VOLTAGE_SCALE))
+        )
+        self.current_scale: float = float(
+            opts.get(CONF_CURRENT_SCALE, data.get(CONF_CURRENT_SCALE, DEFAULT_CURRENT_SCALE))
+        )
+        self.energy_scale: float = float(
+            opts.get(CONF_ENERGY_SCALE, data.get(CONF_ENERGY_SCALE, DEFAULT_ENERGY_SCALE))
+        )
+
+        # Apply hints from imported Tuya datamodel (if available and not overridden in options)
+        self._apply_datamodel_hints(opts)
+
         # Device categorization (Sockets / Switches vs Lights)
         self.category: str = str(opts.get(CONF_CATEGORY, data.get(CONF_CATEGORY, ""))).strip().lower()
         self.configured_device_type: str = str(
@@ -180,6 +264,9 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ).strip().lower()
         self.device_type: str = DEVICE_TYPE_LIGHT  # Auto-detected in _detect_datapoint_layout
         self.switch_dps: dict[str, str] = {}
+        self.config_select_dps: dict[str, dict[str, Any]] = {}
+        self.config_switch_dps: dict[str, dict[str, Any]] = {}
+        self.force_dps: list[int] = list(self.reset_dpids)
 
         # Socket lock & command coalescing: Tuya devices only allow 1 concurrent connection
         self._lock = asyncio.Lock()
@@ -190,6 +277,15 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._confirmed_dps: dict[str, Any] = {}
         self._known_dp_keys: set[str] = set()
 
+        # Hybrid push state
+        self._push_task: asyncio.Task[None] | None = None
+        self._push_running: bool = False
+        self._consecutive_failures: int = 0
+        self._last_heartbeat: float = 0.0
+        self._dps_updated_toggle: bool = False
+        self._refresh_force_dps_next: bool = False
+        self._rediscovery_callback: Callable[[str], None] | None = None
+
         # Datapoint layout mapping (defaults before detection)
         self.dp_power: str = self.custom_dp_power or DP_MODERN_POWER
         self.dp_master_power: str | None = None
@@ -197,6 +293,7 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.dp_brightness: str | None = self.custom_dp_brightness or DP_MODERN_BRIGHTNESS
         self.dp_color_temp: str | None = self.custom_dp_color_temp or DP_MODERN_COLOR_TEMP
         self.dp_color: str | None = self.custom_dp_color or DP_MODERN_COLOR
+        self.dp_scene: str | None = None if self.disabled_dp_scene else (self.custom_dp_scene or DP_MODERN_SCENE)
 
         self.has_brightness: bool = False
         self.has_physical_brightness: bool = False
@@ -211,6 +308,7 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.dp_aux_color: str | None = self.custom_dp_aux_color or DP_AUX_COLOR
         self.dp_aux_mode: str | None = self.custom_dp_aux_mode or DP_AUX_MODE
         self.dp_aux_color_temp: str | None = self.custom_dp_aux_color_temp or DP_AUX_COLOR_TEMP
+        self.dp_aux_scene: str | None = self.custom_dp_aux_scene or DP_AUX_SCENE
         self.has_aux_brightness: bool = False
         self.has_aux_color: bool = False
         self.has_aux_color_temp: bool = False
@@ -223,6 +321,81 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             name=f"{DOMAIN}_{self.device_id}",
             update_interval=timedelta(seconds=max(5, poll_interval)),
         )
+
+    def _apply_datamodel_hints(self, opts: dict[str, Any]) -> None:
+        """Apply min/max/scale metadata imported from Tuya's dpStatusRelationDTOS."""
+        if not self.datamodel:
+            return
+        for entry in self.datamodel:
+            if not isinstance(entry, dict):
+                continue
+            code = str(entry.get("name") or entry.get("dpCode") or "").strip().lower()
+            fmt_raw = entry.get("format") or entry.get("valueDesc")
+            fmt: dict[str, Any] = {}
+            if isinstance(fmt_raw, dict):
+                fmt = fmt_raw
+            elif isinstance(fmt_raw, str) and fmt_raw.strip().startswith("{"):
+                try:
+                    fmt = json.loads(fmt_raw)
+                except Exception:
+                    fmt = {}
+
+            if code in ("bright_value", "bright_value_v2"):
+                if CONF_BRIGHTNESS_MIN not in opts and "min" in fmt:
+                    try:
+                        self.brightness_min = int(fmt["min"])
+                    except (ValueError, TypeError):
+                        pass
+                if CONF_BRIGHTNESS_MAX not in opts and "max" in fmt:
+                    try:
+                        self.brightness_max = int(fmt["max"])
+                    except (ValueError, TypeError):
+                        pass
+            elif code in ("temp_value", "temp_value_v2"):
+                if CONF_COLOR_TEMP_MIN not in opts and "min" in fmt:
+                    try:
+                        self.color_temp_min = int(fmt["min"])
+                    except (ValueError, TypeError):
+                        pass
+                if CONF_COLOR_TEMP_MAX not in opts and "max" in fmt:
+                    try:
+                        self.color_temp_max = int(fmt["max"])
+                    except (ValueError, TypeError):
+                        pass
+            elif code == "cur_power" and CONF_POWER_SCALE not in opts and "scale" in fmt:
+                try:
+                    self.power_scale = float(10 ** (-int(fmt["scale"])))
+                except (ValueError, TypeError):
+                    pass
+            elif code == "cur_voltage" and CONF_VOLTAGE_SCALE not in opts and "scale" in fmt:
+                try:
+                    self.voltage_scale = float(10 ** (-int(fmt["scale"])))
+                except (ValueError, TypeError):
+                    pass
+            elif code == "cur_current" and CONF_CURRENT_SCALE not in opts and "scale" in fmt:
+                try:
+                    self.current_scale = float(10 ** (-int(fmt["scale"])))
+                except (ValueError, TypeError):
+                    pass
+            elif code == "add_ele" and CONF_ENERGY_SCALE not in opts and "scale" in fmt:
+                try:
+                    self.energy_scale = float(10 ** (-int(fmt["scale"])))
+                except (ValueError, TypeError):
+                    pass
+
+    @property
+    def push_running(self) -> bool:
+        """Return True if the local_push background task is active."""
+        return self._push_running and self._push_task is not None and not self._push_task.done()
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Return count of consecutive communication failures."""
+        return self._consecutive_failures
+
+    def set_rediscovery_callback(self, callback: Callable[[str], None] | None) -> None:
+        """Register callback notified when the device fails repeatedly (DHCP recovery)."""
+        self._rediscovery_callback = callback
 
     @property
     def is_light(self) -> bool:
@@ -245,26 +418,29 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return any(w in name_lower for w in ["steck", "socket", "plug", "outlet"]) or not self.category
 
     def _get_device(self) -> tinytuya.BulbDevice:
-        """Get or initialize the TinyTuya BulbDevice instance with a persistent socket."""
+        """Get or initialize the TinyTuya BulbDevice instance."""
         if self._device is None:
-            version_val = 3.3
-            if self.protocol_str != PROTOCOL_AUTO:
-                try:
-                    version_val = float(self.protocol_str)
-                except ValueError:
-                    version_val = 3.3
+            version_val, is_dev22 = parse_protocol_version(self.protocol_str)
+            self.force_device22 = is_dev22
 
+            # Use persistent socket unless poll_only is explicitly enabled
+            persist = not self.poll_only
             dev = tinytuya.BulbDevice(
                 dev_id=self.device_id,
                 address=self.host,
                 local_key=self.local_key,
                 version=version_val,
-                persist=True,
+                persist=persist,
             )
             dev.set_socketTimeout(2.0)
             dev.set_socketRetryLimit(1)
             dev.set_socketRetryDelay(0.2)
-            dev.set_dpsUsed({})
+            if is_dev22:
+                dev.dev_type = "device22"
+                dps_map = {str(dp): None for dp in self.force_dps} if self.force_dps else {"1": None}
+                dev.set_dpsUsed(dps_map)
+            else:
+                dev.set_dpsUsed({})
             self._device = dev
         return self._device
 
@@ -302,6 +478,8 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 device.close()
                 break
             if isinstance(msg, dict):
+                if str(msg.get("Err", "")) == "904":
+                    continue
                 if "Err" in msg or "Error" in msg:
                     device.close()
                     break
@@ -314,6 +492,17 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Synchronously query device status via TinyTuya (runs in executor)."""
         device = self._get_device()
         self._drain_device_socket(device)
+
+        refresh_force_dps = self._refresh_force_dps_next
+        self._refresh_force_dps_next = False
+
+        # Periodically trigger updatedps() for energy monitoring sockets so power/voltage refresh
+        if refresh_force_dps and self.force_dps and self._initialized:
+            try:
+                device.updatedps(self.force_dps)
+            except Exception as err:
+                _LOGGER.debug("[%s] updatedps(%s) failed: %s", self.device_id, self.force_dps, err)
+
         try:
             data = device.status()
         except Exception as err:
@@ -332,12 +521,29 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._device = None
             raise UpdateFailed(f"Invalid response from Tuya device: {data}")
 
+        # Zombie-recovery: if status failed on an offline/internet-blocked device and reset_dpids exist
+        if "dps" not in data and (self.reset_dpids or (self.is_switch and self.force_dps)):
+            recovery_dps = self.reset_dpids or self.force_dps
+            _LOGGER.debug("[%s] Attempting zombie recovery via updatedps(%s)", self.device_id, recovery_dps)
+            try:
+                device.updatedps(recovery_dps)
+                retry_data = device.status()
+                if isinstance(retry_data, dict) and "dps" in retry_data:
+                    data = retry_data
+            except Exception:
+                pass
+
         if "Error" in data:
-            if self.protocol_str == PROTOCOL_AUTO:
-                for candidate_version in [3.4, 3.5, 3.1]:
+            if self.protocol_configured == PROTOCOL_AUTO:
+                for candidate_proto in AUTO_PROTOCOL_CANDIDATES:
+                    if candidate_proto == self.protocol_str:
+                        continue
+                    candidate_ver, is_dev22 = parse_protocol_version(candidate_proto)
                     _LOGGER.debug(
-                        "Auto-probing protocol %s for device %s",
-                        candidate_version,
+                        "Auto-probing protocol %s (v%s, dev22=%s) for device %s",
+                        candidate_proto,
+                        candidate_ver,
+                        is_dev22,
                         self.device_id,
                     )
                     try:
@@ -346,7 +552,10 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         pass
                     if hasattr(device, "real_local_key"):
                         device.local_key = device.real_local_key
-                    device.set_version(candidate_version)
+                    device.dev_type = "device22" if is_dev22 else "default"
+                    if is_dev22:
+                        device.set_dpsUsed({"1": None})
+                    device.set_version(candidate_ver)
                     try:
                         data = device.status()
                     except Exception:
@@ -354,10 +563,11 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if isinstance(data, dict) and "dps" in data:
                         _LOGGER.info(
                             "Discovered working protocol %s for device %s",
-                            candidate_version,
+                            candidate_proto,
                             self.device_id,
                         )
-                        self.protocol_str = str(candidate_version)
+                        self.protocol_str = candidate_proto
+                        self.force_device22 = is_dev22
                         break
 
         if "dps" not in data:
@@ -375,13 +585,80 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return data
 
+    def _detect_config_and_energy_dps(self, dps: dict[str, Any]) -> None:
+        """Detect optional energy monitoring and configuration DPs."""
+        # 1. Energy monitoring force_dps (for switches/sockets)
+        if self.device_type == DEVICE_TYPE_SWITCH:
+            for dp_str in (DP_CURRENT, DP_POWER, DP_VOLTAGE):
+                if dp_str in self.switch_dps:
+                    continue
+                val = dps.get(dp_str)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    dp_int = int(dp_str)
+                    if dp_int not in self.force_dps:
+                        self.force_dps.append(dp_int)
+
+        # 2. Config select DPs (relay_status, light_mode)
+        self.config_select_dps = {}
+        self.config_switch_dps = {}
+
+        # Build lookup from imported datamodel if available
+        dm_by_id: dict[str, dict[str, Any]] = {}
+        for item in self.datamodel:
+            if isinstance(item, dict) and item.get("id") is not None:
+                dm_by_id[str(item["id"])] = item
+
+        # Relay power-on status (DP 38 or datamodel dpCode == relay_status)
+        for dp_id, val in dps.items():
+            dm_code = str(dm_by_id.get(dp_id, {}).get("name") or "").lower()
+            if (dp_id == DP_RELAY_STATUS or dm_code == "relay_status") and isinstance(val, str):
+                low_val = val.lower()
+                if low_val in RELAY_STATUS_VALUES or dm_code == "relay_status":
+                    options = list(RELAY_STATUS_VALUES)
+                    if low_val not in options:
+                        options.append(low_val)
+                    self.config_select_dps[dp_id] = {
+                        "key": "relay_status",
+                        "name": "Einschaltverhalten",
+                        "icon": "mdi:power-settings",
+                        "options": options,
+                    }
+            elif (dp_id == DP_LIGHT_MODE or dm_code == "light_mode") and isinstance(val, str):
+                low_val = val.lower()
+                if low_val in LIGHT_MODE_VALUES or dm_code == "light_mode":
+                    options = list(LIGHT_MODE_VALUES)
+                    if low_val not in options:
+                        options.append(low_val)
+                    self.config_select_dps[dp_id] = {
+                        "key": "light_mode",
+                        "name": "Status-LED",
+                        "icon": "mdi:led-on",
+                        "options": options,
+                    }
+            elif (dp_id == DP_DO_NOT_DISTURB or dm_code == "do_not_disturb") and isinstance(val, bool):
+                if self.device_type == DEVICE_TYPE_LIGHT or dm_code == "do_not_disturb":
+                    self.config_switch_dps[dp_id] = {
+                        "key": "do_not_disturb",
+                        "name": "Nicht stören (Power-Memory)",
+                        "icon": "mdi:bell-sleep",
+                    }
+            elif (
+                (dp_id in (DP_CHILD_LOCK, DP_CHILD_LOCK_ALT) and self.device_type == DEVICE_TYPE_SWITCH)
+                or dm_code == "child_lock"
+            ) and isinstance(val, bool):
+                if dp_id not in self.switch_dps:
+                    self.config_switch_dps[dp_id] = {
+                        "key": "child_lock",
+                        "name": "Kindersicherung",
+                        "icon": "mdi:human-child",
+                    }
+
     def _detect_datapoint_layout(self, dps: dict[str, Any]) -> None:
         """Inspect DPS dictionary to identify device type (Light vs Switch/Socket) and layout."""
         # Ensure all DP keys are strings
         dps = {str(k): v for k, v in dps.items()}
 
         # 1. Determine device classification (Light vs Switch/Socket)
-        # Any device with aux light (DP 102) or dual light controls (101 & 102) is definitively a light fixture!
         if (DP_MAIN_POWER in dps and DP_AUX_POWER in dps) or DP_AUX_POWER in dps or self.custom_dp_aux_power:
             self.device_type = DEVICE_TYPE_LIGHT
         elif self.configured_device_type == DEVICE_TYPE_SWITCH:
@@ -389,7 +666,6 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif self.configured_device_type == DEVICE_TYPE_LIGHT:
             self.device_type = DEVICE_TYPE_LIGHT
         else:
-            # Auto-detection
             if self.category in CATEGORY_SOCKETS:
                 self.device_type = DEVICE_TYPE_SWITCH
             elif self.category in CATEGORY_LIGHTS:
@@ -401,7 +677,6 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 elif any(w in title_lower for w in ["lampe", "lamp", "light", "leuchte", "birne", "bulb", "stripe", "strip"]):
                     self.device_type = DEVICE_TYPE_LIGHT
                 else:
-                    # Check for presence of lighting-specific DPs
                     has_light_features = False
                     if "21" in dps and isinstance(dps["21"], str) and dps["21"] in ("white", "colour", "scene", "music"):
                         has_light_features = True
@@ -423,7 +698,6 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.switch_dps[self.custom_dp_power] = "Steckdose"
                 self.dp_power = self.custom_dp_power
             else:
-                # Check for socket relays (e.g. 1..7)
                 found_switches = []
                 for candidate in ["1", "2", "3", "4", "5", "6", "7"]:
                     if candidate in dps and isinstance(dps[candidate], bool):
@@ -446,12 +720,14 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.switch_dps["1"] = "Steckdose"
                     self.dp_power = "1"
 
+            self._detect_config_and_energy_dps(dps)
             _LOGGER.info(
-                "Tuya device (%s) configured as %s (Category=%s): Switch DPs=%s",
+                "Tuya device (%s) configured as %s (Category=%s): Switch DPs=%s, ForceDPs=%s",
                 self.device_id,
                 "Steckdose / Socket" if self.is_socket else "Switch",
                 self.category,
                 self.switch_dps,
+                self.force_dps,
             )
             self._initialized = True
             return
@@ -464,7 +740,6 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         # Detect Legacy Type A Lamp (DP 1-5 layout)
-        # Type A lamps: Power=1, Mode=2, Brightness=3 (25-255), ColorTemp=4 (0-255), Color=5 (14-char hex)
         is_type_a = False
         if not is_dual_fixture:
             if self.custom_dp_power == DP_LEGACY_POWER:
@@ -477,7 +752,6 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 is_type_a = True
 
         if is_type_a:
-            # On Type A lamps, default Type B DPs (20, 21, 22, 23, 24) must NOT override Type A DPs (1, 2, 3, 4, 5)
             self.dp_power = (
                 self.custom_dp_power
                 if self.custom_dp_power and self.custom_dp_power not in (DP_MODERN_POWER, "auto")
@@ -504,18 +778,20 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if self.custom_dp_color and self.custom_dp_color not in (DP_MODERN_COLOR, "auto")
                 else DP_LEGACY_COLOR
             )
+            self.dp_scene = (
+                None
+                if self.disabled_dp_scene
+                else (self.custom_dp_scene or (DP_LEGACY_SCENE if DP_LEGACY_SCENE in dps else None))
+            )
 
-            # For Type A lamps, default brightness range is 25 - 255 unless explicitly customized (not 1000)
             if self.brightness_max == DEFAULT_BRIGHTNESS_MAX or self.brightness_max > 255:
                 self.brightness_min = 25
                 self.brightness_max = 255
 
-            # For Type A lamps, default color temp range is 0 - 255 unless explicitly customized (not 1000)
             if self.color_temp_max == DEFAULT_COLOR_TEMP_MAX or self.color_temp_max > 255:
                 self.color_temp_min = 0
                 self.color_temp_max = 255
 
-            # For Type A lamps, default color format is 14-char hex (RRGGBBHHHHSSVV)
             if self.color_type in (COLOR_TYPE_HSV_HEX_12, "rgb8", "auto"):
                 self.color_type = COLOR_TYPE_RGBHSV_HEX_14
 
@@ -523,28 +799,21 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.has_brightness = True
             self.has_color_temp = True
             self.has_color = True
-            _LOGGER.debug(
-                "[%s] Configured as Type A lamp: power=%s, mode=%s, bright=%s (%s-%s), cct=%s (%s-%s), color=%s (%s)",
-                self.device_id, self.dp_power, self.dp_mode, self.dp_brightness,
-                self.brightness_min, self.brightness_max, self.dp_color_temp,
-                self.color_temp_min, self.color_temp_max, self.dp_color, self.color_type
-            )
 
         elif is_dual_fixture and DP_MAIN_POWER in dps:
-            # Dual-source fixture: DP 101 is main light switch, DP 20 is master hardware switch
             self.dp_power = DP_MAIN_POWER
             self.dp_master_power = DP_MODERN_POWER if DP_MODERN_POWER in dps else None
             self.dp_mode = None if self.disabled_dp_mode else (self.custom_dp_mode or (DP_MODERN_MODE if DP_MODERN_MODE in dps else None))
             self.dp_brightness = None if self.disabled_dp_brightness else (self.custom_dp_brightness or (DP_MODERN_BRIGHTNESS if DP_MODERN_BRIGHTNESS in dps else None))
             self.dp_color_temp = None if self.disabled_dp_color_temp else (self.custom_dp_color_temp or (DP_MODERN_COLOR_TEMP if DP_MODERN_COLOR_TEMP in dps else None))
             self.dp_color = None if self.disabled_dp_color else (self.custom_dp_color or (DP_MODERN_COLOR if DP_MODERN_COLOR in dps else None))
+            self.dp_scene = None if self.disabled_dp_scene else (self.custom_dp_scene or (DP_MODERN_SCENE if DP_MODERN_SCENE in dps else None))
             self.has_physical_brightness = bool(self.dp_brightness)
             self.has_brightness = bool(self.dp_brightness or (self.dp_color and self.color_type != COLOR_TYPE_RGB_HEX_6))
             self.has_color_temp = bool(self.dp_color_temp)
             self.has_color = bool(self.dp_color)
 
         else:
-            # Modern Type B lamp (DP 20-25)
             self.dp_power = self.custom_dp_power or DP_MODERN_POWER
             self.dp_master_power = None
 
@@ -591,15 +860,16 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.dp_color = _resolve_dp(
                 self.custom_dp_color, self.disabled_dp_color, DP_MODERN_COLOR, DP_LEGACY_COLOR, DP_MODERN_COLOR
             )
+            self.dp_scene = _resolve_dp(
+                self.custom_dp_scene, self.disabled_dp_scene, DP_MODERN_SCENE, DP_LEGACY_SCENE, DP_MODERN_SCENE
+            )
 
             if has_reported_light_dps:
-                # Device already reported its feature DPs: do NOT synthesize absent DPs (e.g. DP 22/23 on RGB-only wall washers)
                 self.has_physical_brightness = bool(self.dp_brightness)
                 self.has_brightness = bool(self.dp_brightness)
                 self.has_color_temp = bool(self.dp_color_temp)
                 self.has_color = bool(self.dp_color)
             else:
-                # Standby / minimal status fallback (e.g. only DP 20 reported so far)
                 is_cat_light = self.category in CATEGORY_LIGHTS
                 self.has_physical_brightness = bool(
                     not self.disabled_dp_brightness and (self.custom_dp_brightness or is_cat_light)
@@ -611,19 +881,11 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.has_color = bool(
                     not self.disabled_dp_color and (self.custom_dp_color or is_cat_light)
                 )
-            _LOGGER.debug(
-                "[%s] Configured as Type B lamp: power=%s, mode=%s, bright=%s (%s-%s), cct=%s (%s-%s), color=%s (%s)",
-                self.device_id, self.dp_power, self.dp_mode, self.dp_brightness,
-                self.brightness_min, self.brightness_max, self.dp_color_temp,
-                self.color_temp_min, self.color_temp_max, self.dp_color, self.color_type
-            )
 
-        # If lamp has color (HSV) but no separate white brightness DP (e.g. floor lamps where brightness is in DP 24),
-        # brightness is supported through the HSV color value
         if not self.has_brightness and self.has_color and self.color_type != COLOR_TYPE_RGB_HEX_6:
             self.has_brightness = True
 
-        # 3. Auxiliary / Secondary light detection (e.g. Sockel / Base / Aux light)
+        # 3. Auxiliary / Secondary light detection (Sockel / Base)
         if self.custom_dp_aux_power or DP_AUX_POWER in dps:
             self.has_aux_light = True
             self.dp_aux_power = self.custom_dp_aux_power or DP_AUX_POWER
@@ -631,6 +893,7 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.dp_aux_color = self.custom_dp_aux_color or DP_AUX_COLOR
             self.dp_aux_mode = self.custom_dp_aux_mode or DP_AUX_MODE
             self.dp_aux_color_temp = self.custom_dp_aux_color_temp or DP_AUX_COLOR_TEMP
+            self.dp_aux_scene = self.custom_dp_aux_scene or DP_AUX_SCENE
 
             self.has_aux_brightness = bool(
                 self.custom_dp_aux_brightness
@@ -653,46 +916,218 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not self.has_aux_brightness and self.has_aux_color:
                 self.has_aux_brightness = True
 
-            _LOGGER.info(
-                "Tuya lamp (%s): Detected auxiliary light (Sockel/Base) -> Power=%s, Bright=%s (has=%s), Color=%s (has=%s), Mode=%s",
-                self.device_id,
-                self.dp_aux_power,
-                self.dp_aux_brightness,
-                self.has_aux_brightness,
-                self.dp_aux_color,
-                self.has_aux_color,
-                self.dp_aux_mode,
-            )
-
-        _LOGGER.info(
-            "Tuya lamp (%s) configured: Power=%s (master=%s), Bright=%s (min=%s, max=%s, has=%s), Temp=%s (min=%s, max=%s, rev=%s, has=%s), Color=%s (type=%s, has=%s), AuxLight=%s",
-            self.device_id,
-            self.dp_power,
-            self.dp_master_power,
-            self.dp_brightness,
-            self.brightness_min,
-            self.brightness_max,
-            self.has_brightness,
-            self.dp_color_temp,
-            self.color_temp_min,
-            self.color_temp_max,
-            self.color_temp_reverse,
-            self.has_color_temp,
-            self.dp_color,
-            self.color_type,
-            self.has_color,
-            self.has_aux_light,
-        )
+        self._detect_config_and_energy_dps(dps)
         self._initialized = True
 
+    def _merge_incoming_dps(self, raw_dps: dict[str, Any]) -> dict[str, Any]:
+        """Merge incoming DPS into confirmed state and re-detect layout when new keys arrive."""
+        raw_norm = {str(k): v for k, v in raw_dps.items()}
+        self._confirmed_dps.update(raw_norm)
+        merged_dps = dict(self._confirmed_dps)
+        if self._pending_dps:
+            merged_dps.update(self._pending_dps)
+
+        new_keys = set(raw_norm.keys()) - self._known_dp_keys
+        if not self._initialized or new_keys or (DP_AUX_POWER in merged_dps and not self.has_aux_light):
+            self._known_dp_keys.update(raw_norm.keys())
+            self._detect_datapoint_layout(merged_dps)
+
+        return merged_dps
+
+    def _record_failure(self) -> None:
+        """Increment failure counter and trigger conservative DHCP rediscovery when offline."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= 3 and self._rediscovery_callback is not None:
+            try:
+                self._rediscovery_callback(self.device_id)
+            except Exception as err:
+                _LOGGER.debug("[%s] Rediscovery callback error: %s", self.device_id, err)
+
+    def _record_success(self) -> None:
+        """Reset failure counter after successful device communication."""
+        self._consecutive_failures = 0
+
+    def start_push(self) -> None:
+        """Start the background local_push receive & heartbeat loop (unless poll_only)."""
+        if self.poll_only:
+            return
+        if self._push_running and self._push_task and not self._push_task.done():
+            return
+        self._push_running = True
+        self._push_task = self.hass.async_create_task(self._async_push_loop())
+
+    def stop_push(self) -> None:
+        """Stop the background local_push task."""
+        self._push_running = False
+        if self._push_task is not None and not self._push_task.done():
+            self._push_task.cancel()
+        self._push_task = None
+
+    def _sync_socket_wait_readable(self, device: tinytuya.BulbDevice, timeout: float = 0.25) -> bool | None:
+        """Wait briefly for incoming bytes on persistent socket without blocking outgoing commands.
+
+        Returns True if readable, False if idle timeout, or None if socket is closed/unavailable.
+        """
+        sock = getattr(device, "socket", None)
+        if not isinstance(sock, socket.socket):
+            return None
+        try:
+            if sock.fileno() < 0:
+                return None
+            readable, _, _ = select.select([sock], [], [], timeout)
+            return bool(readable)
+        except Exception:
+            return None
+
+    def _sync_receive_push_frame(self, device: tinytuya.BulbDevice) -> dict[str, Any] | None:
+        """Read a single frame from an already-readable persistent socket."""
+        sock = getattr(device, "socket", None)
+        if not isinstance(sock, socket.socket):
+            return {"Err": "901", "Error": "Socket closed"}
+        try:
+            peek = sock.recv(1, socket.MSG_PEEK)
+        except Exception:
+            peek = b""
+        if not peek:
+            return {"Err": "905", "Error": "Socket closed by peer"}
+        try:
+            msg = device.receive()
+        except Exception as err:
+            return {"Err": "901", "Error": str(err)}
+        return msg if isinstance(msg, dict) else None
+
+    def _sync_send_heartbeat(self, device: tinytuya.BulbDevice) -> dict[str, Any] | None:
+        """Send a non-blocking heartbeat packet to keep the persistent TCP connection alive."""
+        try:
+            return device.heartbeat(nowait=True)
+        except TypeError:
+            try:
+                return device.heartbeat(True)
+            except Exception as err:
+                return {"Err": "901", "Error": str(err)}
+        except Exception as err:
+            return {"Err": "901", "Error": str(err)}
+
+    async def _async_push_loop(self) -> None:
+        """Background loop receiving instant local push frames and sending keepalive heartbeats."""
+        _LOGGER.debug("[%s] Starting local_push loop (%s)", self.device_id, self.host)
+        backoff_idx = 0
+        try:
+            while self._push_running:
+                if self._flush_in_progress or self._pending_dps:
+                    await asyncio.sleep(0.1)
+                    continue
+
+                device = self._device
+                if device is None or getattr(device, "socket", None) is None:
+                    # Wait for next scheduled refresh or attempt gentle reconnect
+                    delay = _BACKOFF_STEPS[min(backoff_idx, len(_BACKOFF_STEPS) - 1)]
+                    await asyncio.sleep(delay)
+                    if not self._push_running:
+                        break
+                    try:
+                        async with self._lock:
+                            data = await self.hass.async_add_executor_job(self._sync_fetch_status)
+                        if isinstance(data, dict) and isinstance(data.get("dps"), dict):
+                            merged = self._merge_incoming_dps(data["dps"])
+                            data["dps"] = merged
+                            self.async_set_updated_data(data)
+                            self._last_heartbeat = time.monotonic()
+                            backoff_idx = 0
+                            self._record_success()
+                    except Exception as err:
+                        _LOGGER.debug("[%s] Push reconnect attempt failed: %s", self.device_id, err)
+                        backoff_idx = min(backoff_idx + 1, len(_BACKOFF_STEPS) - 1)
+                        self._record_failure()
+                    continue
+
+                # Non-blocking wait outside the command lock so slider bursts stay instant
+                readable = await self.hass.async_add_executor_job(
+                    self._sync_socket_wait_readable, device, 0.25
+                )
+                if not self._push_running:
+                    break
+
+                if readable is None:
+                    async with self._lock:
+                        if self._device is device:
+                            try:
+                                device.close()
+                            except Exception:
+                                pass
+                            self._device = None
+                    continue
+
+                if readable:
+                    async with self._lock:
+                        if self._device is not device:
+                            continue
+                        msg = await self.hass.async_add_executor_job(
+                            self._sync_receive_push_frame, device
+                        )
+                    if isinstance(msg, dict):
+                        err_code = str(msg.get("Err", ""))
+                        if err_code == "904":
+                            # Protocol 3.4 returns 904 when no new push data is pending
+                            continue
+                        if err_code in _DISCONNECT_ERRORS or "Error" in msg:
+                            _LOGGER.debug("[%s] Push socket error (%s); reconnecting", self.device_id, msg)
+                            async with self._lock:
+                                if self._device is device:
+                                    try:
+                                        device.close()
+                                    except Exception:
+                                        pass
+                                    self._device = None
+                            self._record_failure()
+                            continue
+                        if isinstance(msg.get("dps"), dict) and not self._pending_dps:
+                            merged = self._merge_incoming_dps(msg["dps"])
+                            payload_data = dict(self.data or {})
+                            payload_data["dps"] = merged
+                            self.async_set_updated_data(payload_data)
+                            self._last_heartbeat = time.monotonic()
+                            backoff_idx = 0
+                            self._record_success()
+                    continue
+
+                # Periodic heartbeat every 5s when idle
+                now = time.monotonic()
+                if now - self._last_heartbeat >= DEFAULT_HEARTBEAT_INTERVAL:
+                    if not self._lock.locked() and not self._flush_in_progress:
+                        async with self._lock:
+                            if self._device is device:
+                                hb_res = await self.hass.async_add_executor_job(
+                                    self._sync_send_heartbeat, device
+                                )
+                                if isinstance(hb_res, dict) and str(hb_res.get("Err", "")) in _DISCONNECT_ERRORS:
+                                    try:
+                                        device.close()
+                                    except Exception:
+                                        pass
+                                    self._device = None
+                                    self._record_failure()
+                                else:
+                                    self._last_heartbeat = now
+        except asyncio.CancelledError:
+            _LOGGER.debug("[%s] local_push loop cancelled", self.device_id)
+        except Exception as err:
+            _LOGGER.warning("[%s] local_push loop exited unexpectedly: %s", self.device_id, err)
+        finally:
+            self._push_running = False
+
     async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch latest state from the bulb."""
+        """Fetch latest state from the device (initial refresh & periodic fallback poll)."""
         if (self._flush_in_progress or self._pending_dps) and self._initialized and self.data:
             return self.data
 
         async with self._lock:
             if self._pending_dps and self._initialized and self.data:
                 return self.data
+
+            # Alternate updatedps() on energy monitoring sockets every other poll
+            self._refresh_force_dps_next = bool(self.force_dps and self._dps_updated_toggle)
+            self._dps_updated_toggle = not self._dps_updated_toggle
 
             try:
                 data = await self.hass.async_add_executor_job(self._sync_fetch_status)
@@ -703,24 +1138,15 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     except Exception:
                         pass
                     self._device = None
-                raise UpdateFailed(f"Error communicating with Tuya lamp ({self.host}): {err}") from err
+                self._record_failure()
+                raise UpdateFailed(f"Error communicating with Tuya device ({self.host}): {err}") from err
+
+            self._record_success()
+            self._last_heartbeat = time.monotonic()
 
             raw_dps = data.get("dps", {})
             if isinstance(raw_dps, dict):
-                raw_norm = {str(k): v for k, v in raw_dps.items()}
-                # Preserve previously confirmed DPs if new response is a delta or partial status
-                # (essential for Type A legacy lamps which only report DP 1 in standby),
-                # without keeping unconfirmed optimistic DPs.
-                self._confirmed_dps.update(raw_norm)
-                merged_dps = dict(self._confirmed_dps)
-                if self._pending_dps:
-                    merged_dps.update(self._pending_dps)
-                data["dps"] = merged_dps
-
-                new_keys = set(raw_norm.keys()) - self._known_dp_keys
-                if not self._initialized or new_keys or (DP_AUX_POWER in merged_dps and not self.has_aux_light):
-                    self._known_dp_keys.update(raw_norm.keys())
-                    self._detect_datapoint_layout(merged_dps)
+                data["dps"] = self._merge_incoming_dps(raw_dps)
 
             return data
 
@@ -737,7 +1163,6 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             result = {"Error": str(err)}
 
         if isinstance(result, dict) and "Error" in result:
-            # Stale connection recovery: close and retry once with fresh connection
             try:
                 device.close()
             except Exception:
@@ -809,8 +1234,6 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Send DPS changes to device, coalescing rapid bursts into the latest state."""
         norm_payload = {str(k): v for k, v in payload.items()}
 
-        # Apply optimistic update immediately so concurrent calls (e.g. rapid slider drags)
-        # observe the latest target color/brightness when constructing subsequent payloads.
         if self.data and isinstance(self.data.get("dps"), dict):
             if not self._confirmed_dps:
                 self._confirmed_dps = dict(self.data["dps"])
@@ -838,6 +1261,8 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 try:
                     async with self._lock:
                         result = await self.hass.async_add_executor_job(self._sync_send_dps, batch)
+                        self._last_heartbeat = time.monotonic()
+                        self._record_success()
                         if isinstance(result, dict) and isinstance(result.get("dps"), dict):
                             confirmed = {str(k): v for k, v in result["dps"].items()}
                             self._confirmed_dps.update(confirmed)
@@ -858,7 +1283,8 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         elif result is None:
                             await self._async_verify_white_mode_after_send(batch)
                 except Exception as err:
-                    _LOGGER.error("Failed to send command to Tuya lamp (%s): %s", self.host, err)
+                    _LOGGER.error("Failed to send command to Tuya device (%s): %s", self.host, err)
+                    self._record_failure()
                     if not self._pending_dps and self._confirmed_dps and self.data and isinstance(self.data.get("dps"), dict):
                         self.data["dps"] = dict(self._confirmed_dps)
                         self.async_set_updated_data(self.data)
@@ -884,8 +1310,22 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return await fut
 
+    async def async_rescan_live(self) -> dict[str, Any]:
+        """Force an immediate live status query and re-run automatic layout detection."""
+        async with self._lock:
+            self._refresh_force_dps_next = True
+            data = await self.hass.async_add_executor_job(self._sync_fetch_status)
+        if isinstance(data, dict) and isinstance(data.get("dps"), dict):
+            merged = self._merge_incoming_dps(data["dps"])
+            self._detect_datapoint_layout(merged)
+            data["dps"] = merged
+            self.async_set_updated_data(data)
+            self._record_success()
+        return data
+
     def close(self) -> None:
-        """Close socket connection and cleanup resources."""
+        """Stop push loop, close socket connection, and cleanup resources."""
+        self.stop_push()
         if self._device is not None:
             try:
                 self._device.close()

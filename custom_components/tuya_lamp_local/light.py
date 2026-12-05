@@ -7,25 +7,40 @@ from typing import Any
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
     ATTR_HS_COLOR,
     ATTR_RGB_COLOR,
     ATTR_WHITE,
     ColorMode,
     LightEntity,
+    LightEntityFeature,
 )
+try:
+    from homeassistant.components.light import EFFECT_OFF
+except ImportError:
+    EFFECT_OFF = "off"
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     COLOR_TYPE_RGBHSV_HEX_14,
     COLOR_TYPE_RGB_HEX_6,
     DOMAIN,
+    EFFECT_CUSTOM,
+    EFFECT_MUSIC,
     MODE_COLOUR,
+    MODE_MUSIC,
+    MODE_SCENE,
     MODE_WHITE,
+    SCENE_LIST_RGBW_1000,
+    SCENE_LIST_RGBW_255,
+    SCENE_LIST_RGB_1000,
     encode_hs_color,
     ha_brightness_to_tuya,
     ha_hs_to_rgb,
@@ -100,7 +115,7 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(_check_and_add_entities))
 
 
-class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
+class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, LightEntity):
     """Representation of the main Tuya Local Lamp."""
 
     _attr_has_entity_name = True
@@ -110,6 +125,7 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
         """Initialize the main light."""
         super().__init__(coordinator)
         self.entry = entry
+        self._restored_is_on: bool | None = None
         self._attr_unique_id = f"{coordinator.device_id}_light"
 
         self._attr_device_info = DeviceInfo(
@@ -118,6 +134,13 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
             manufacturer="Tuya",
             model=f"Wi-Fi Smart Lamp (Protocol {coordinator.protocol_str})",
         )
+
+    async def async_added_to_hass(self) -> None:
+        """Restore previous state until live device data arrives."""
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            self._restored_is_on = last_state.state == STATE_ON
 
     @property
     def name(self) -> str | None:
@@ -156,11 +179,59 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
     @property
     def is_on(self) -> bool:
         """Return True if the main light is on."""
+        if not self._dps and self._restored_is_on is not None:
+            return self._restored_is_on
         power_on = to_bool(self._get_dp(self.coordinator.dp_power, False))
         if self.coordinator.dp_master_power:
             master_on = to_bool(self._get_dp(self.coordinator.dp_master_power, True))
             return power_on and master_on
         return power_on
+
+    def _scene_map(self) -> dict[str, str]:
+        """Return matching Tuya scene presets for this lamp's protocol/range."""
+        if self.coordinator.brightness_max <= 255:
+            return SCENE_LIST_RGBW_255
+        if not self.coordinator.has_physical_brightness:
+            return SCENE_LIST_RGB_1000
+        return SCENE_LIST_RGBW_1000
+
+    @property
+    def supported_features(self) -> LightEntityFeature:
+        """Return supported light features (Effect/Scene when mode or scene DP exists)."""
+        if self.coordinator.dp_mode and (
+            self.coordinator.dp_scene or self.coordinator.has_color
+        ):
+            return LightEntityFeature.EFFECT
+        return LightEntityFeature(0)
+
+    @property
+    def effect_list(self) -> list[str] | None:
+        """Return the list of available effects/scenes."""
+        if not (self.supported_features & LightEntityFeature.EFFECT):
+            return None
+        effects = [EFFECT_OFF, *self._scene_map().keys(), EFFECT_MUSIC]
+        return effects
+
+    @property
+    def effect(self) -> str | None:
+        """Return the active effect/scene if the lamp is in scene or music mode."""
+        if not (self.supported_features & LightEntityFeature.EFFECT):
+            return None
+        current_mode = str(self._get_dp(self.coordinator.dp_mode, "") or "")
+        if current_mode == MODE_MUSIC:
+            return EFFECT_MUSIC
+        if current_mode.startswith(MODE_SCENE):
+            scenes = self._scene_map()
+            for name, payload_val in scenes.items():
+                if payload_val == current_mode:
+                    return name
+            if self.coordinator.dp_scene:
+                scene_val = str(self._get_dp(self.coordinator.dp_scene, "") or "")
+                for name, payload_val in scenes.items():
+                    if payload_val == scene_val:
+                        return name
+            return EFFECT_CUSTOM
+        return EFFECT_OFF
 
     @property
     def supported_color_modes(self) -> set[ColorMode]:
@@ -348,8 +419,33 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
             )
         )
 
+        # Handle Effect / Scene / Music mode
+        if ATTR_EFFECT in kwargs and self.coordinator.dp_mode:
+            req_effect = str(kwargs[ATTR_EFFECT])
+            if req_effect == EFFECT_OFF:
+                payload[self.coordinator.dp_mode] = (
+                    MODE_WHITE
+                    if (self.coordinator.has_physical_brightness or self.coordinator.supports_white_mode)
+                    else MODE_COLOUR
+                )
+            elif req_effect == EFFECT_MUSIC:
+                payload[self.coordinator.dp_mode] = MODE_MUSIC
+            else:
+                scene_val = self._scene_map().get(req_effect)
+                if scene_val is not None:
+                    if scene_val.startswith(MODE_SCENE):
+                        payload[self.coordinator.dp_mode] = scene_val
+                    else:
+                        payload[self.coordinator.dp_mode] = MODE_SCENE
+                        if self.coordinator.dp_scene:
+                            payload[self.coordinator.dp_scene] = scene_val
+                else:
+                    payload[self.coordinator.dp_mode] = MODE_SCENE
+                    if self.coordinator.dp_scene:
+                        payload[self.coordinator.dp_scene] = req_effect
+
         # Handle Dedicated White Mode (ATTR_WHITE)
-        if ATTR_WHITE in kwargs:
+        elif ATTR_WHITE in kwargs:
             white_bright = kwargs[ATTR_WHITE]
             if has_physical_bright_dp:
                 payload[self.coordinator.dp_brightness] = ha_brightness_to_tuya(
@@ -497,7 +593,7 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
         await self.coordinator.async_send_dps(payload)
 
 
-class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
+class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, LightEntity):
     """Representation of an auxiliary Tuya Local Lamp light (Sockel / Base / Secondary light)."""
 
     _attr_has_entity_name = True
@@ -507,6 +603,7 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
         """Initialize the auxiliary light."""
         super().__init__(coordinator)
         self.entry = entry
+        self._restored_is_on: bool | None = None
         self._attr_unique_id = f"{coordinator.device_id}_aux"
 
         self._attr_device_info = DeviceInfo(
@@ -515,6 +612,13 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
             manufacturer="Tuya",
             model=f"Wi-Fi Smart Lamp (Protocol {coordinator.protocol_str})",
         )
+
+    async def async_added_to_hass(self) -> None:
+        """Restore previous state until live device data arrives."""
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            self._restored_is_on = last_state.state == STATE_ON
 
     @property
     def name(self) -> str | None:
@@ -569,11 +673,48 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
     @property
     def is_on(self) -> bool:
         """Return True if the auxiliary light is on."""
+        if not self._dps and self._restored_is_on is not None:
+            return self._restored_is_on
         aux_on = to_bool(self._get_dp(self.coordinator.dp_aux_power, False))
         if self.coordinator.dp_master_power:
             master_on = to_bool(self._get_dp(self.coordinator.dp_master_power, True))
             return aux_on and master_on
         return aux_on
+
+    @property
+    def supported_features(self) -> LightEntityFeature:
+        """Return supported features for the auxiliary light."""
+        if self.coordinator.dp_aux_mode and (
+            self.coordinator.dp_aux_scene or self.coordinator.has_aux_color
+        ):
+            return LightEntityFeature.EFFECT
+        return LightEntityFeature(0)
+
+    @property
+    def effect_list(self) -> list[str] | None:
+        """Return available scenes/effects for the auxiliary light."""
+        if not (self.supported_features & LightEntityFeature.EFFECT):
+            return None
+        scenes = SCENE_LIST_RGBW_1000 if self.coordinator.has_aux_brightness else SCENE_LIST_RGB_1000
+        return [EFFECT_OFF, *scenes.keys(), EFFECT_MUSIC]
+
+    @property
+    def effect(self) -> str | None:
+        """Return active scene/effect of the auxiliary light."""
+        if not (self.supported_features & LightEntityFeature.EFFECT):
+            return None
+        current_mode = str(self._get_dp(self.coordinator.dp_aux_mode, "") or "")
+        if current_mode == MODE_MUSIC:
+            return EFFECT_MUSIC
+        if current_mode.startswith(MODE_SCENE):
+            scenes = SCENE_LIST_RGBW_1000 if self.coordinator.has_aux_brightness else SCENE_LIST_RGB_1000
+            if self.coordinator.dp_aux_scene:
+                scene_val = str(self._get_dp(self.coordinator.dp_aux_scene, "") or "")
+                for name, payload_val in scenes.items():
+                    if payload_val == scene_val:
+                        return name
+            return EFFECT_CUSTOM
+        return EFFECT_OFF
 
     @property
     def supported_color_modes(self) -> set[ColorMode]:
@@ -733,8 +874,22 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], LightEntity):
         if self.coordinator.dp_master_power:
             payload[self.coordinator.dp_master_power] = True
 
+        # Handle Effect / Scene / Music mode
+        if ATTR_EFFECT in kwargs and self.coordinator.dp_aux_mode:
+            req_effect = str(kwargs[ATTR_EFFECT])
+            scenes = SCENE_LIST_RGBW_1000 if self.coordinator.has_aux_brightness else SCENE_LIST_RGB_1000
+            if req_effect == EFFECT_OFF:
+                payload[self.coordinator.dp_aux_mode] = MODE_WHITE if self.coordinator.has_aux_brightness else MODE_COLOUR
+            elif req_effect == EFFECT_MUSIC:
+                payload[self.coordinator.dp_aux_mode] = MODE_MUSIC
+            else:
+                scene_val = scenes.get(req_effect)
+                payload[self.coordinator.dp_aux_mode] = MODE_SCENE
+                if self.coordinator.dp_aux_scene:
+                    payload[self.coordinator.dp_aux_scene] = scene_val if scene_val is not None else req_effect
+
         # Handle Dedicated White Mode (ATTR_WHITE)
-        if ATTR_WHITE in kwargs:
+        elif ATTR_WHITE in kwargs:
             white_bright = kwargs[ATTR_WHITE]
             if self.coordinator.dp_aux_brightness:
                 payload[self.coordinator.dp_aux_brightness] = ha_brightness_to_tuya(

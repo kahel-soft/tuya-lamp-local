@@ -18,10 +18,22 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.storage import Store
+try:
+    from homeassistant.helpers.selector import (
+        QrCodeSelector,
+        QrCodeSelectorConfig,
+        QrErrorCorrectionLevel,
+    )
+except ImportError:
+    QrCodeSelector = None
+    QrCodeSelectorConfig = None
+    QrErrorCorrectionLevel = None
 import tinytuya
 import voluptuous as vol
 
+from .cloud_qr import TuyaQRCloudClient
 from .const import (
+    AUTO_PROTOCOL_CANDIDATES,
     CATEGORY_LIGHTS,
     CATEGORY_SOCKETS,
     COLOR_TYPES,
@@ -38,19 +50,24 @@ from .const import (
     CONF_COLOR_TEMP_MIN,
     CONF_COLOR_TEMP_REVERSE,
     CONF_COLOR_TYPE,
+    CONF_CURRENT_SCALE,
+    CONF_DATAMODEL,
     CONF_DEVICE_ID,
     CONF_DEVICE_TYPE,
     CONF_DISCOVERY_METHOD,
+    CONF_DP_AUX_BRIGHTNESS,
+    CONF_DP_AUX_COLOR,
+    CONF_DP_AUX_COLOR_TEMP,
+    CONF_DP_AUX_MODE,
+    CONF_DP_AUX_POWER,
+    CONF_DP_AUX_SCENE,
     CONF_DP_BRIGHTNESS,
     CONF_DP_COLOR,
     CONF_DP_COLOR_TEMP,
     CONF_DP_MODE,
     CONF_DP_POWER,
-    CONF_DP_AUX_POWER,
-    CONF_DP_AUX_BRIGHTNESS,
-    CONF_DP_AUX_COLOR,
-    CONF_DP_AUX_COLOR_TEMP,
-    CONF_DP_AUX_MODE,
+    CONF_DP_SCENE,
+    CONF_ENERGY_SCALE,
     CONF_FILE_PATH,
     CONF_HOST,
     CONF_JSON_DATA,
@@ -59,29 +76,41 @@ from .const import (
     CONF_MIN_KELVIN,
     CONF_NAME,
     CONF_POLL_INTERVAL,
+    CONF_POLL_ONLY,
+    CONF_POWER_SCALE,
+    CONF_PRODUCT_ID,
     CONF_PROTOCOL_VERSION,
+    CONF_RESET_DPIDS,
     CONF_SELECTED_DEVICE,
     CONF_SELECTED_DEVICES,
     CONF_SERVER_URL,
+    CONF_USER_CODE,
+    CONF_VOLTAGE_SCALE,
     DEFAULT_BRIGHTNESS_MAX,
     DEFAULT_BRIGHTNESS_MIN,
     DEFAULT_COLOR_TEMP_MAX,
     DEFAULT_COLOR_TEMP_MIN,
+    DEFAULT_CURRENT_SCALE,
+    DEFAULT_ENERGY_SCALE,
     DEFAULT_MAX_KELVIN,
     DEFAULT_MIN_KELVIN,
     DEFAULT_POLL_INTERVAL,
+    DEFAULT_POWER_SCALE,
     DEFAULT_TUYA_LOCAL_KEY_URL,
+    DEFAULT_VOLTAGE_SCALE,
     DEVICE_TYPE_AUTO,
     DEVICE_TYPES,
     DOMAIN,
     METHOD_CACHED,
     METHOD_CLOUD,
     METHOD_MANUAL,
+    METHOD_QR_CLOUD,
     METHOD_TUYA_LOCAL_KEY_JSON,
     METHOD_TUYA_LOCAL_KEY_SERVER,
     PROTOCOL_AUTO,
     PROTOCOLS,
     TUYA_REGIONS,
+    parse_protocol_version,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -318,25 +347,33 @@ def _validate_connection(data: dict[str, Any]) -> tuple[bool, str | None, dict[s
         except ValueError:
             pass
 
-    versions_to_try = [3.3, 3.4, 3.5, 3.1] if protocol_str == PROTOCOL_AUTO else [float(protocol_str)]
+    candidates = (
+        list(AUTO_PROTOCOL_CANDIDATES)
+        if protocol_str == PROTOCOL_AUTO
+        else [str(protocol_str)]
+    )
 
     last_error = None
-    for version in versions_to_try:
+    for candidate_proto in candidates:
+        version_val, is_dev22 = parse_protocol_version(candidate_proto)
         device = None
         try:
             device = tinytuya.BulbDevice(
                 dev_id=device_id,
                 address=host,
                 local_key=local_key,
-                version=version,
+                version=version_val,
             )
             device.set_socketTimeout(2.5)
             device.set_socketRetryLimit(1)
             device.set_socketRetryDelay(0.2)
+            if is_dev22:
+                device.dev_type = "device22"
+                device.set_dpsUsed({"1": None})
             status = device.status()
 
             if isinstance(status, dict) and "dps" in status:
-                return True, str(version), status
+                return True, candidate_proto, status
             if isinstance(status, dict) and "Error" in status:
                 last_error = status["Error"]
         except Exception as err:
@@ -540,6 +577,8 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Initialize flow state."""
         self._discovered_devices: dict[str, dict[str, Any]] = {}
         self._selected_device: dict[str, Any] | None = None
+        self._qr_client: TuyaQRCloudClient | None = None
+        self._qr_token: str | None = None
 
     @staticmethod
     @callback
@@ -567,6 +606,8 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if method == METHOD_CACHED:
                 self._discovered_devices = unconfigured_cached
                 return await self.async_step_select_device()
+            if method == METHOD_QR_CLOUD:
+                return await self.async_step_qr_user_code()
             if method == METHOD_TUYA_LOCAL_KEY_SERVER:
                 return await self.async_step_tuya_local_key_server()
             if method == METHOD_TUYA_LOCAL_KEY_JSON:
@@ -578,12 +619,13 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         methods = {}
         if unconfigured_cached:
             methods[METHOD_CACHED] = f"Gefundene Geräte hinzufügen ({len(unconfigured_cached)} verfügbar)"
+        methods[METHOD_QR_CLOUD] = "SmartLife / Tuya App (QR-Code – kein Developer-Account)"
         methods[METHOD_TUYA_LOCAL_KEY_SERVER] = "Tuya Local Key Add-on (Automatisch über Server-URL)"
         methods[METHOD_TUYA_LOCAL_KEY_JSON] = "Raw JSON einfügen (aus Tuya Local Key kopiert)"
         methods[METHOD_CLOUD] = "Tuya IoT Developer Cloud (API Key & Secret)"
         methods[METHOD_MANUAL] = "Manuelle Direkteingabe (IP, ID, Local Key)"
 
-        default_method = METHOD_CACHED if unconfigured_cached else METHOD_TUYA_LOCAL_KEY_SERVER
+        default_method = METHOD_CACHED if unconfigured_cached else METHOD_QR_CLOUD
 
         schema = vol.Schema(
             {
@@ -594,6 +636,103 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="user",
             data_schema=schema,
+        )
+
+    async def async_step_qr_user_code(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Step 1 of SmartLife/Tuya QR login: enter User Code from the mobile app."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            user_code = str(user_input.get(CONF_USER_CODE, "")).strip()
+            if self._qr_client is None:
+                self._qr_client = TuyaQRCloudClient(self.hass)
+            try:
+                qr_token = await self._qr_client.async_get_qr_code(user_code)
+                if qr_token:
+                    self._qr_token = qr_token
+                    return await self.async_step_qr_scan()
+                errors["base"] = "qr_login_error"
+            except Exception as err:
+                _LOGGER.error("Tuya QR setup failed: %s", err)
+                errors["base"] = "qr_login_error"
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_USER_CODE): str,
+            }
+        )
+        return self.async_show_form(
+            step_id="qr_user_code",
+            data_schema=schema,
+            errors=errors,
+        )
+
+    async def async_step_qr_scan(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Step 2 of SmartLife/Tuya QR login: display QR code and import devices."""
+        errors: dict[str, str] = {}
+
+        if self._qr_client is None or not self._qr_token:
+            return await self.async_step_qr_user_code()
+
+        if user_input is not None:
+            try:
+                logged_in = await self._qr_client.async_login()
+                if logged_in:
+                    parsed_list = await self._qr_client.async_get_devices(
+                        extract_ip_fn=_extract_device_ip,
+                        fetch_datamodels=True,
+                    )
+                    lan_mapping = await self.hass.async_add_executor_job(_sync_scan_lan)
+                    await _async_resolve_devices_ips(self.hass, parsed_list, lan_mapping)
+
+                    self._discovered_devices = {}
+                    for dev in parsed_list:
+                        dev_id = dev["id"]
+                        lan_info = lan_mapping.get(dev_id, {})
+                        if dev["version"] == PROTOCOL_AUTO and lan_info.get("version"):
+                            dev["version"] = lan_info["version"]
+                        self._discovered_devices[dev_id] = dev
+
+                    if not self._discovered_devices:
+                        errors["base"] = "no_devices_found"
+                    else:
+                        await _async_save_cached_devices(self.hass, self._discovered_devices)
+                        return await self.async_step_select_device()
+                else:
+                    # Refresh QR token on retry
+                    refreshed = await self._qr_client.async_get_qr_code()
+                    if refreshed:
+                        self._qr_token = refreshed
+                    errors["base"] = "qr_login_error"
+            except Exception as err:
+                _LOGGER.error("Tuya QR device fetch failed: %s", err)
+                errors["base"] = "qr_login_error"
+
+        qr_uri = f"tuyaSmart--qrLogin?token={self._qr_token}"
+        if QrCodeSelector is not None and QrCodeSelectorConfig is not None:
+            schema = vol.Schema(
+                {
+                    vol.Optional("qr_code"): QrCodeSelector(
+                        config=QrCodeSelectorConfig(
+                            data=qr_uri,
+                            scale=5,
+                            error_correction_level=QrErrorCorrectionLevel.QUARTILE,
+                        )
+                    )
+                }
+            )
+        else:
+            schema = vol.Schema({})
+
+        return self.async_show_form(
+            step_id="qr_scan",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"qr_uri": qr_uri},
         )
 
     async def async_step_tuya_local_key_server(
@@ -869,6 +1008,8 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_PROTOCOL_VERSION: dev.get("version", PROTOCOL_AUTO),
                 CONF_POLL_INTERVAL: DEFAULT_POLL_INTERVAL,
                 CONF_CATEGORY: dev.get("category", ""),
+                CONF_PRODUCT_ID: dev.get("product_id", ""),
+                CONF_DATAMODEL: dev.get("datamodel", []),
             }
             self.hass.async_create_task(
                 self.hass.config_entries.flow.async_init(
@@ -893,6 +1034,8 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_PROTOCOL_VERSION: first_dev.get("version", PROTOCOL_AUTO),
             CONF_POLL_INTERVAL: DEFAULT_POLL_INTERVAL,
             CONF_CATEGORY: first_cat,
+            CONF_PRODUCT_ID: first_dev.get("product_id", ""),
+            CONF_DATAMODEL: first_dev.get("datamodel", []),
         }
         fallback_prefix = "Tuya Steckdose" if first_cat in CATEGORY_SOCKETS else "Tuya Lamp"
         title = first_name if first_name else f"{fallback_prefix} ({first_host})"
@@ -925,6 +1068,10 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             user_input[CONF_DEVICE_ID] = device_id
             user_input[CONF_LOCAL_KEY] = user_input[CONF_LOCAL_KEY].strip()
             user_input[CONF_CATEGORY] = dev.get("category", "")
+            if dev.get("product_id"):
+                user_input[CONF_PRODUCT_ID] = dev["product_id"]
+            if dev.get("datamodel"):
+                user_input[CONF_DATAMODEL] = dev["datamodel"]
 
             if not host:
                 errors[CONF_HOST] = "host_required"
@@ -1134,15 +1281,19 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
         current_poll = opts.get(
             CONF_POLL_INTERVAL, data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
         )
+        current_poll_only = bool(opts.get(CONF_POLL_ONLY, data.get(CONF_POLL_ONLY, False)))
+        current_reset_dpids = str(opts.get(CONF_RESET_DPIDS, data.get(CONF_RESET_DPIDS, "")))
 
         network_schema = vol.Schema(
             {
                 vol.Required(CONF_HOST, default=current_host): str,
                 vol.Required(CONF_LOCAL_KEY, default=current_key): str,
                 vol.Optional(CONF_PROTOCOL_VERSION, default=current_protocol): vol.In(PROTOCOLS),
+                vol.Optional(CONF_POLL_ONLY, default=current_poll_only): bool,
                 vol.Optional(CONF_POLL_INTERVAL, default=current_poll): vol.All(
-                    vol.Coerce(int), vol.Range(min=5, max=120)
+                    vol.Coerce(int), vol.Range(min=5, max=300)
                 ),
+                vol.Optional(CONF_RESET_DPIDS, default=current_reset_dpids): str,
             }
         )
 
@@ -1247,6 +1398,29 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
                 coordinator.dp_aux_mode if coordinator and coordinator.has_aux_light else ("106" if "106" in live_dps else ""),
             ),
         )
+        current_scene = opts.get(
+            CONF_DP_SCENE,
+            data.get(CONF_DP_SCENE, (coordinator.dp_scene or "") if coordinator else "25"),
+        )
+        current_aux_scene = opts.get(
+            CONF_DP_AUX_SCENE,
+            data.get(
+                CONF_DP_AUX_SCENE,
+                coordinator.dp_aux_scene if coordinator and coordinator.has_aux_light else ("107" if "107" in live_dps else ""),
+            ),
+        )
+        current_power_scale = float(
+            opts.get(CONF_POWER_SCALE, data.get(CONF_POWER_SCALE, coordinator.power_scale if coordinator else DEFAULT_POWER_SCALE))
+        )
+        current_voltage_scale = float(
+            opts.get(CONF_VOLTAGE_SCALE, data.get(CONF_VOLTAGE_SCALE, coordinator.voltage_scale if coordinator else DEFAULT_VOLTAGE_SCALE))
+        )
+        current_current_scale = float(
+            opts.get(CONF_CURRENT_SCALE, data.get(CONF_CURRENT_SCALE, coordinator.current_scale if coordinator else DEFAULT_CURRENT_SCALE))
+        )
+        current_energy_scale = float(
+            opts.get(CONF_ENERGY_SCALE, data.get(CONF_ENERGY_SCALE, coordinator.energy_scale if coordinator else DEFAULT_ENERGY_SCALE))
+        )
 
         current_dev_type = opts.get(CONF_DEVICE_TYPE, data.get(CONF_DEVICE_TYPE, DEVICE_TYPE_AUTO))
 
@@ -1266,11 +1440,17 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
                 vol.Optional(CONF_DP_COLOR, default=current_color): str,
                 vol.Optional(CONF_COLOR_TYPE, default=current_color_type): vol.In(COLOR_TYPES),
                 vol.Optional(CONF_DP_MODE, default=current_mode): str,
+                vol.Optional(CONF_DP_SCENE, default=current_scene): str,
                 vol.Optional(CONF_DP_AUX_POWER, default=current_aux_power): str,
                 vol.Optional(CONF_DP_AUX_BRIGHTNESS, default=current_aux_bright): str,
                 vol.Optional(CONF_DP_AUX_COLOR, default=current_aux_color): str,
                 vol.Optional(CONF_DP_AUX_COLOR_TEMP, default=current_aux_temp): str,
                 vol.Optional(CONF_DP_AUX_MODE, default=current_aux_mode): str,
+                vol.Optional(CONF_DP_AUX_SCENE, default=current_aux_scene): str,
+                vol.Optional(CONF_POWER_SCALE, default=current_power_scale): vol.Coerce(float),
+                vol.Optional(CONF_VOLTAGE_SCALE, default=current_voltage_scale): vol.Coerce(float),
+                vol.Optional(CONF_CURRENT_SCALE, default=current_current_scale): vol.Coerce(float),
+                vol.Optional(CONF_ENERGY_SCALE, default=current_energy_scale): vol.Coerce(float),
             }
         )
 

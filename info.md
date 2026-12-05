@@ -14,24 +14,12 @@
 
 ## 🌟 Key Features & Highlights
 
-* **100% Local LAN Control:** Direct communication via TCP port 6668 in your local Wi-Fi. Operates completely independently from the Tuya Cloud — works even during full internet outages.
-* **Multi-Fixture Floor Lamps & Dual-Channel Lights:**
-  * Automatic detection and independent control for multi-light fixtures (e.g. floor lamps with **Main Uplight** and **Base/Sockel Ambient Light**).
-  * Main light and Base/Auxiliary light are created as **separate Home Assistant entities** (`Main Light` and `Base Light`).
-  * Dedicated **White Mode** (`ColorMode.WHITE`) and Color Mode (`ColorMode.HS` / `ColorMode.RGB`) without data point collisions.
-* **Smart Sockets & Multi-Outlet Power Strips (`switch`):**
-  * Sockets and smart plugs (categories `cz`, `pc`) are automatically recognized and registered as **`switch` with device class `outlet`** — not misidentified as lights!
-  * **Multi-Outlet Power Strips (`pc`):** Each outlet (`Socket 1`, `Socket 2`, `USB`) is registered as a separate switch entity under a unified device.
-  * **Relay Protection for Energy Monitoring:** Prevents relay malfunction on power-metering sockets (voltage measurement on DP 20 is ignored; the relay operates safely via DP 1).
-* **Dynamic Entity Registration & Live Rescan:**
-  * When new light channels or socket outlets are detected at runtime, they are **automatically registered without requiring a Home Assistant restart**.
-  * Via **Configure $\rightarrow$ Rescan Device Type, Outlets & Live DPs**, any device can be live-probed and re-synchronized directly over Wi-Fi with one click.
-* **Persistent Local Device Cache & Multi-Select Setup:**
-  * Discovered devices from the *Tuya Local Key* add-on or cloud query are persistently stored in local Home Assistant storage (`.storage`).
-  * On subsequent setups, the **`Add Discovered Devices (Cache)`** option appears at the top.
-  * Multi-select support: Add multiple or all discovered lights and sockets simultaneously via checkboxes with 1 click.
-* **Single-Socket Concurrency Lock:** Thread-safe socket management prevents Tuya Wi-Fi microcontrollers from locking up.
-* **Broad Protocol Support:** Tuya protocols **3.1, 3.3, 3.4, and 3.5** (including modern AES-GCM and session key handshakes).
+* **100% Local LAN Control with Real-Time Local Push (`local_push`):** Direct TCP port 6668 communication with persistent heartbeat & non-blocking push receive loop (plus optional `poll_only` mode per device). Works completely offline without the Tuya Cloud.
+* **SmartLife / Tuya App QR-Code Setup:** Import all devices, `local_key`s, and DP datamodels via QR code without a Tuya Developer account (temporary session discarded immediately after import).
+* **Multi-Fixture Floor Lamps, Dual-Channel Lights & Effects:** Automatic detection for **Main Light** and **Base/Sockel**, dedicated `ColorMode.WHITE`, HS/RGB colors, and **Scenes / Effects & Music Mode** (`LightEntityFeature.EFFECT`).
+* **Smart Sockets, Multi-Outlet Power Strips & Energy Monitoring (`switch` + `sensor`):** Automatic `outlet` switches plus native Energy-Dashboard-ready sensors for **Power (W)**, **Voltage (V)**, **Current (mA)**, and **Energy (kWh)** with automatic `updatedps` refresh.
+* **Config Entities, Auto-DHCP IP Recovery, Diagnostics & Services:** Automatic `relay_status` / `light_mode` / `child_lock` / `do_not_disturb` config entities, verified DHCP IP recovery (UDP port 7000), redacted Diagnostics download, and `set_dp` / `send_dps` / `rescan_device` services.
+* **Broad Protocol Support:** Tuya protocols **3.1, 3.2, 3.3, 3.4, 3.5** plus explicit `device22` variants (**3.22, 3.42, 3.52**).
 
 ## 🔌 Supported Device Types
 
@@ -54,23 +42,12 @@
 
 ## 🌟 Highlights & Funktionen
 
-* **100 % Lokale Steuerung:** Direkte Kommunikation über TCP Port 6668 im lokalen WLAN. Funktioniert dauerhaft autark – auch bei komplettem Internetausfall.
-* **Multi-Lichtquellen (Dual-Channel):**
-  * Automatische Erkennung und unabhängige Steuerung von Stehlampen mit **Hauptlicht** und **Sockel/Base-Beleuchtung**.
-  * Beide Lichtquellen werden als separate Entitäten (`Hauptlicht` und `Sockel`) angelegt.
-  * Echter Weißmodus (`ColorMode.WHITE`) und Farbmodus (`ColorMode.HS` / `ColorMode.RGB`) ohne Datenpunkt-Kollisionen.
-* **Smarte Steckdosen & Mehrfachleisten (`switch`):**
-  * Sockets und Zwischenstecker (Kategorie `cz`, `pc`) werden automatisch als **`switch` mit Geräteklasse `outlet`** angelegt – nicht fälschlicherweise als Lampe!
-  * **Mehrfachsteckdosen (`pc`):** Jede Steckdose (`Steckdose 1`, `Steckdose 2`, `USB`) wird als separater Schalter unter einem gemeinsamen Gerät bereitgestellt.
-  * **Relais-Schutz bei Strommessung:** Verhindert Fehlsteuerungen bei Steckdosen mit Energy Monitoring (Spannungswert auf DP 20 wird ignoriert, Relais sauber über DP 1 geschaltet).
-* **Dynamische Erkennung & Live-Rescan:**
-  * Erkennt das Plugin beim Polling oder nach dem Einschalten neue Lichtkanäle oder Schalter, werden diese **zur Laufzeit ohne Home Assistant Neustart automatisch nachgetragen**.
-  * Über **Konfigurieren $\rightarrow$ Gerätetyp, Steckdosen & Live-DPs neu scannen** kann jedes Gerät jederzeit per Mausklick live im Netzwerk abgefragt und synchronisiert werden.
-* **Gerätelisten-Cache & Mehrfachauswahl (Multi-Select):**
-  * Einmal gefundene Geräte werden dauerhaft lokal im Speicher gemerkt.
-  * Beim Hinzufügen können mehrere oder alle Geräte per Checkbox auf einmal eingerichtet werden.
-* **Single-Socket Lock & Schutz:** Verhindert das Einfrieren der Tuya-WLAN-Chips durch thread-sichere Socket-Verwaltung.
-* **Breite Protokoll-Unterstützung:** Unterstützt die Tuya-Protokollversionen **3.1, 3.3, 3.4 und 3.5** (inkl. AES-GCM und Session-Key Handshake).
+* **100 % Lokale Steuerung mit Echtzeit Local Push (`local_push`):** Direkte TCP-Port-6668-Kommunikation mit persistentem Heartbeat und nicht-blockierendem Push-Empfang (inkl. optionalem `poll_only`-Modus pro Gerät). Funktioniert dauerhaft autark ohne Tuya-Cloud.
+* **SmartLife / Tuya App QR-Code-Einrichtung:** Alle Geräte, `local_key`s und DP-Datenmodelle per QR-Code ohne Tuya-Developer-Account importieren (temporäre Sitzung wird sofort verworfen).
+* **Multi-Lichtquellen (Dual-Channel) & Szenen-Effekte:** Automatische Erkennung für **Hauptlicht** und **Sockel/Base**, echter Weißmodus (`ColorMode.WHITE`), HS/RGB-Farben sowie **Szenen / Effekte & Musikmodus** (`LightEntityFeature.EFFECT`).
+* **Smarte Steckdosen, Mehrfachleisten & Strommessung (`switch` + `sensor`):** Automatische `outlet`-Schalter sowie Energy-Dashboard-fähige Sensoren für **Leistung (W)**, **Spannung (V)**, **Strom (mA)** und **Energie (kWh)** inkl. automatischem `updatedps`-Refresh.
+* **Config-Entitäten, Auto-DHCP-IP-Recovery, Diagnostics & Services:** Automatische Konfigurations-Entitäten (`relay_status`, `light_mode`, `child_lock`, `do_not_disturb`), verifizierte DHCP-IP-Recovery (UDP Port 7000), maskierter Diagnose-Download und `set_dp` / `send_dps` / `rescan_device` Services.
+* **Breite Protokoll-Unterstützung:** Tuya-Protokollversionen **3.1, 3.2, 3.3, 3.4, 3.5** sowie explizite `device22`-Varianten (**3.22, 3.42, 3.52**).
 
 ## 🔌 Unterstützte Gerätetypen
 

@@ -1,4 +1,4 @@
-"""Home Assistant Switch platform for Tuya Local Sockets and Switches."""
+"""Home Assistant Switch platform for Tuya Local Sockets, Switches, and Config toggles."""
 from __future__ import annotations
 
 import logging
@@ -9,10 +9,12 @@ from homeassistant.components.switch import (
     SwitchEntity,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, to_bool
@@ -26,12 +28,12 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Tuya Local Switch/Socket platform."""
+    """Set up Tuya Local Switch/Socket and optional Config switch entities."""
     coordinator: TuyaLampCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     ent_reg = er.async_get(hass)
 
-    # If the device is classified as a light, do not create switch entities
+    # If the device is classified as a light, clean up any legacy main switch entities
     if not coordinator.is_switch:
         for dp_id in ["1", "2", "3", "4", "20"]:
             old_switch_uid = f"{coordinator.device_id}_switch_{dp_id}"
@@ -44,28 +46,43 @@ async def async_setup_entry(
                     old_entity_id,
                 )
                 ent_reg.async_remove(old_entity_id)
-        return
 
     known_unique_ids: set[str] = set()
 
     def _check_and_add_switches() -> None:
-        """Inspect coordinator data and add newly discovered switch/socket entities."""
+        """Inspect coordinator data and add newly discovered switch/socket/config entities."""
         new_entities: list[SwitchEntity] = []
 
-        # If switch_dps is empty, fallback to single socket on dp_power
-        dps_to_setup = coordinator.switch_dps or {coordinator.dp_power: "Steckdose"}
-        is_multi = len(dps_to_setup) > 1
+        # 1. Main socket / relay switch entities (only for switch/socket devices)
+        if coordinator.is_switch:
+            dps_to_setup = coordinator.switch_dps or {coordinator.dp_power: "Steckdose"}
+            is_multi = len(dps_to_setup) > 1
 
-        for dp_id, label in dps_to_setup.items():
-            uid = f"{coordinator.device_id}_switch_{dp_id}"
+            for dp_id, label in dps_to_setup.items():
+                uid = f"{coordinator.device_id}_switch_{dp_id}"
+                if uid not in known_unique_ids:
+                    known_unique_ids.add(uid)
+                    new_entities.append(
+                        TuyaLocalSwitch(
+                            coordinator,
+                            entry,
+                            dp_id=dp_id,
+                            label=label if is_multi else None,
+                        )
+                    )
+
+        # 2. Optional CONFIG switch entities (e.g. child_lock, do_not_disturb)
+        for dp_id, meta in coordinator.config_switch_dps.items():
+            uid = f"{coordinator.device_id}_config_switch_{dp_id}"
             if uid not in known_unique_ids:
                 known_unique_ids.add(uid)
                 new_entities.append(
-                    TuyaLocalSwitch(
+                    TuyaLocalConfigSwitch(
                         coordinator,
                         entry,
                         dp_id=dp_id,
-                        label=label if is_multi else None,
+                        name=meta["name"],
+                        icon=meta.get("icon", "mdi:cog"),
                     )
                 )
 
@@ -76,7 +93,7 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(_check_and_add_switches))
 
 
-class TuyaLocalSwitch(CoordinatorEntity[TuyaLampCoordinator], SwitchEntity):
+class TuyaLocalSwitch(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, SwitchEntity):
     """Representation of a Tuya Local Socket / Switch."""
 
     _attr_has_entity_name = True
@@ -93,6 +110,7 @@ class TuyaLocalSwitch(CoordinatorEntity[TuyaLampCoordinator], SwitchEntity):
         self.entry = entry
         self.dp_id = dp_id
         self._label = label
+        self._restored_is_on: bool | None = None
         self._attr_unique_id = f"{coordinator.device_id}_switch_{dp_id}"
 
         if coordinator.is_socket:
@@ -111,6 +129,13 @@ class TuyaLocalSwitch(CoordinatorEntity[TuyaLampCoordinator], SwitchEntity):
             model=f"Wi-Fi {model_type} (Protocol {coordinator.protocol_str})",
         )
 
+    async def async_added_to_hass(self) -> None:
+        """Restore previous state until live device data arrives."""
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            self._restored_is_on = last_state.state == STATE_ON
+
     @property
     def name(self) -> str | None:
         """Return socket name (e.g. 'Steckdose 1' or None for single socket)."""
@@ -120,6 +145,8 @@ class TuyaLocalSwitch(CoordinatorEntity[TuyaLampCoordinator], SwitchEntity):
     def is_on(self) -> bool:
         """Return True if the socket/switch is on."""
         dps = self.coordinator.data.get("dps", {}) if self.coordinator.data else {}
+        if not dps and self._restored_is_on is not None:
+            return self._restored_is_on
         val = dps.get(self.dp_id, dps.get(int(self.dp_id) if str(self.dp_id).isdigit() else None, False))
         return to_bool(val, default=False)
 
@@ -129,4 +156,53 @@ class TuyaLocalSwitch(CoordinatorEntity[TuyaLampCoordinator], SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the socket/switch off."""
+        await self.coordinator.async_send_dps({self.dp_id: False})
+
+
+class TuyaLocalConfigSwitch(CoordinatorEntity[TuyaLampCoordinator], SwitchEntity):
+    """Configuration switch entity (e.g. child_lock or do_not_disturb)."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        coordinator: TuyaLampCoordinator,
+        entry: ConfigEntry,
+        dp_id: str,
+        name: str,
+        icon: str = "mdi:cog",
+    ) -> None:
+        """Initialize the config switch entity."""
+        super().__init__(coordinator)
+        self.entry = entry
+        self.dp_id = dp_id
+        self._attr_unique_id = f"{coordinator.device_id}_config_switch_{dp_id}"
+        self._attr_name = name
+        self._attr_icon = icon
+
+        model_type = (
+            "Smart Socket / Plug"
+            if coordinator.is_socket
+            else ("Smart Switch" if coordinator.is_switch else "Smart Lamp")
+        )
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, coordinator.device_id)},
+            name=entry.title or f"Tuya {model_type} {coordinator.device_id[-6:]}",
+            manufacturer="Tuya",
+            model=f"Wi-Fi {model_type} (Protocol {coordinator.protocol_str})",
+        )
+
+    @property
+    def is_on(self) -> bool:
+        """Return True if the config toggle is enabled."""
+        dps = self.coordinator.data.get("dps", {}) if self.coordinator.data else {}
+        return to_bool(dps.get(self.dp_id), default=False)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Enable config option."""
+        await self.coordinator.async_send_dps({self.dp_id: True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Disable config option."""
         await self.coordinator.async_send_dps({self.dp_id: False})

@@ -8,6 +8,20 @@
           "discovery_method": "Einrichtungs-Methode"
         }
       },
+      "qr_user_code": {
+        "title": "SmartLife / Tuya App (QR-Code)",
+        "description": "Öffne deine SmartLife- oder Tuya-App unter **Ich -> Einstellungen -> Konto und Sicherheit -> Benutzercode** und gib den Code unten ein. Kein Tuya-Developer-Account nötig – der temporäre Cloud-Token wird nach dem Abruf der Local Keys sofort wieder verworfen.",
+        "data": {
+          "user_code": "App-Benutzercode (User Code)"
+        }
+      },
+      "qr_scan": {
+        "title": "QR-Code mit SmartLife / Tuya App scannen",
+        "description": "Öffne deine SmartLife- oder Tuya-App, tippe oben rechts auf **+** -> **Scannen**, scanne den QR-Code unten und bestätige die Anmeldung am Smartphone. Klicke danach auf **Absenden**.",
+        "data": {
+          "qr_code": "QR-Code"
+        }
+      },
       "tuya_local_key_server": {
         "title": "Tuya Local Key Add-on (Server-URL)",
         "description": "Verbindet sich automatisch mit dem laufenden Tuya Local Key Add-on auf deinem Home Assistant Server.",
@@ -50,7 +64,7 @@
           "device_id": "Geräte-ID (Device ID)",
           "local_key": "Lokaler Schlüssel (Local Key)",
           "protocol_version": "Protokollversion (auto empfohlen)",
-          "poll_interval": "Abfrageintervall (Sekunden)"
+          "poll_interval": "Fallback-Abfrageintervall (Sekunden)"
         }
       },
       "manual": {
@@ -62,7 +76,7 @@
           "device_id": "Geräte-ID (Tuya Device ID)",
           "local_key": "Lokaler Schlüssel (Local Key)",
           "protocol_version": "Protokollversion (auto empfohlen)",
-          "poll_interval": "Abfrageintervall (Sekunden)"
+          "poll_interval": "Fallback-Abfrageintervall (Sekunden)"
         }
       }
     },
@@ -73,6 +87,7 @@
       "cannot_connect_server": "Verbindung zum Tuya Local Key Add-on fehlgeschlagen. Läuft das Add-on? Alternativ kannst du die Methode 'Raw JSON einfügen' nutzen.",
       "no_data_provided": "Bitte füge den Raw JSON Text aus dem Add-on ein.",
       "cloud_fetch_error": "Geräteabruf aus der Tuya Cloud fehlgeschlagen. Bitte Region, Client ID, Secret und Device ID prüfen.",
+      "qr_login_error": "SmartLife / Tuya QR-Anmeldung fehlgeschlagen oder noch nicht bestätigt. Bitte Benutzercode prüfen, neuen QR-Code scannen und erneut versuchen.",
       "no_devices_found": "Es wurden keine kompatiblen Geräte gefunden.",
       "invalid_json": "JSON-Daten fehlerhaft. Bitte prüfe den kopierten Text.",
       "invalid_auth": "Authentifizierung mit dem angegebenen Local Key fehlgeschlagen."
@@ -88,29 +103,31 @@
         "title": "Tuya Gerät konfigurieren",
         "description": "Wähle den Bereich, den du bearbeiten möchtest.",
         "menu_options": {
-          "network": "Netzwerk & Verbindung (IP, Key, Polling)",
-          "datapoints": "Datenpunkte & Grenzwerte (DPs, Helligkeit, CCT, Farben)",
-          "rescan": "Gerätetyp, Steckdosen & Live-DPs neu scannen"
+          "network": "Netzwerk & Verbindung (IP, Key, Local Push / Polling)",
+          "datapoints": "Datenpunkte & Grenzwerte (DPs, CCT, Farben, Szenen, Energie)",
+          "rescan": "Gerätetyp, Steckdosen, Sensoren & Live-DPs neu scannen"
         }
       },
       "rescan": {
         "title": "Gerät neu erkennen & aktualisieren",
-        "description": "Live-Statusabfrage erfolgreich durchgeführt!\n\n**Erkannter Gerätetyp:** {device_type}\n**Erkannte Entitäten / Kanäle:** {light_sources}\n\n**Empfangene Live-DPs:**\n{dps_summary}\n\nKlicke auf Absenden, um die Änderungen zu speichern und erkannte Entitäten (z. B. Steckdosen oder Sockel-Licht) automatisch in Home Assistant zu aktualisieren.",
+        "description": "Live-Statusabfrage erfolgreich durchgeführt!\n\n**Erkannter Gerätetyp:** {device_type}\n**Erkannte Entitäten / Kanäle:** {light_sources}\n\n**Empfangene Live-DPs:**\n{dps_summary}\n\nKlicke auf Absenden, um die Änderungen zu speichern und erkannte Entitäten (z. B. Steckdosen, Sensoren oder Sockel-Licht) automatisch in Home Assistant zu aktualisieren.",
         "data": {}
       },
       "network": {
         "title": "Netzwerk & Verbindungs-Einstellungen",
-        "description": "Passe IP-Adresse, Local Key, Protokollversion oder das Abfrageintervall an.",
+        "description": "Passe IP-Adresse, Local Key, Protokollversion, Push-/Polling-Modus oder Reset-DPs (Zombie-Recovery) an.",
         "data": {
           "host": "IP-Adresse",
           "local_key": "Lokaler Schlüssel (Local Key)",
           "protocol_version": "Protokollversion",
-          "poll_interval": "Abfrageintervall (Sekunden)"
+          "poll_only": "Nur Polling (dauerhafte Local-Push-Verbindung deaktivieren)",
+          "poll_interval": "Fallback- / Abfrageintervall (Sekunden)",
+          "reset_dpids": "Reset- / Refresh-DPs (Optional, kommagetrennt, z. B. 18,19,20)"
         }
       },
       "datapoints": {
         "title": "Datenpunkte & Skalierung (DPs)",
-        "description": "Aktuelle Live-Werte des Geräts:\n{detected_dps}\n\nPasse hier die Zuordnung der Datenpunkte und Grenzwerte für dieses Gerät an.",
+        "description": "Aktuelle Live-Werte des Geräts:\n{detected_dps}\n\nPasse hier die Zuordnung der Datenpunkte, Szenen und Sensor-Skalierungen an.",
         "data": {
           "device_type": "Gerätetyp (auto = Automatisch erkennen, light = Lampe, switch = Steckdose / Schalter)",
           "dp_power": "Power / Ein-Aus-DP (z. B. 20 oder 1)",
@@ -126,11 +143,17 @@
           "dp_color": "Farb-DP (z. B. 24 oder 5)",
           "color_type": "Farb-Codierung (Format)",
           "dp_mode": "Betriebsmodus-DP (z. B. 21 oder 2)",
+          "dp_scene": "Szenen- / Effekt-DP (z. B. 25)",
           "dp_aux_power": "Zusatzlicht / Sockel Power-DP (z. B. 102)",
           "dp_aux_brightness": "Zusatzlicht / Sockel Helligkeits-DP (z. B. 103)",
           "dp_aux_color": "Zusatzlicht / Sockel Farb-DP (z. B. 105)",
           "dp_aux_color_temp": "Zusatzlicht / Sockel Farbtemperatur-DP (CCT, z. B. 104)",
-          "dp_aux_mode": "Zusatzlicht / Sockel Modus-DP (z. B. 106)"
+          "dp_aux_mode": "Zusatzlicht / Sockel Modus-DP (z. B. 106)",
+          "dp_aux_scene": "Zusatzlicht / Sockel Szenen-DP (z. B. 107)",
+          "power_scale": "Leistungs-Skalierung (DP 19, Standard: 0.1 -> W)",
+          "voltage_scale": "Spannungs-Skalierung (DP 20, Standard: 0.1 -> V)",
+          "current_scale": "Strom-Skalierung (DP 18, Standard: 1.0 -> mA)",
+          "energy_scale": "Energie-Skalierung (DP 17, Standard: 0.001 -> kWh)"
         }
       }
     },

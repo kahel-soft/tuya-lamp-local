@@ -4,6 +4,7 @@ from __future__ import annotations
 import colorsys
 import logging
 import math
+from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -16,6 +17,10 @@ CONF_DEVICE_ID = "device_id"
 CONF_LOCAL_KEY = "local_key"
 CONF_PROTOCOL_VERSION = "protocol_version"
 CONF_POLL_INTERVAL = "poll_interval"
+CONF_POLL_ONLY = "poll_only"
+CONF_RESET_DPIDS = "reset_dpids"
+CONF_PRODUCT_ID = "product_id"
+CONF_DATAMODEL = "datamodel"
 
 # Granular DP (DataPoint) configuration keys
 CONF_DP_POWER = "dp_power"
@@ -33,6 +38,18 @@ CONF_MAX_KELVIN = "max_kelvin"
 
 CONF_DP_COLOR = "dp_color"
 CONF_COLOR_TYPE = "color_type"
+CONF_DP_SCENE = "dp_scene"
+
+# Energy monitoring scaling overrides (sockets / power strips)
+CONF_POWER_SCALE = "power_scale"
+CONF_VOLTAGE_SCALE = "voltage_scale"
+CONF_CURRENT_SCALE = "current_scale"
+CONF_ENERGY_SCALE = "energy_scale"
+
+DEFAULT_POWER_SCALE = 0.1
+DEFAULT_VOLTAGE_SCALE = 0.1
+DEFAULT_CURRENT_SCALE = 1.0
+DEFAULT_ENERGY_SCALE = 0.001
 
 # Device categorization & type overrides
 CONF_CATEGORY = "category"
@@ -54,6 +71,7 @@ CONF_DP_AUX_BRIGHTNESS = "dp_aux_brightness"
 CONF_DP_AUX_COLOR = "dp_aux_color"
 CONF_DP_AUX_MODE = "dp_aux_mode"
 CONF_DP_AUX_COLOR_TEMP = "dp_aux_color_temp"
+CONF_DP_AUX_SCENE = "dp_aux_scene"
 CONF_AUX_BRIGHTNESS_MIN = "aux_brightness_min"
 CONF_AUX_BRIGHTNESS_MAX = "aux_brightness_max"
 
@@ -73,6 +91,7 @@ CONF_API_REGION = "api_region"
 CONF_API_KEY = "api_key"
 CONF_API_SECRET = "api_secret"
 CONF_API_DEVICE_ID = "api_device_id"
+CONF_USER_CODE = "user_code"
 CONF_JSON_DATA = "json_data"
 CONF_FILE_PATH = "file_path"
 CONF_SELECTED_DEVICE = "selected_device"
@@ -81,10 +100,15 @@ CONF_SELECTED_DEVICES = "selected_devices"
 DEFAULT_TUYA_LOCAL_KEY_URL = "http://localhost:8000"
 
 METHOD_CACHED = "cached"
+METHOD_QR_CLOUD = "qr_cloud"
 METHOD_TUYA_LOCAL_KEY_SERVER = "tuya_local_key_server"
 METHOD_TUYA_LOCAL_KEY_JSON = "tuya_local_key_json"
 METHOD_CLOUD = "cloud"
 METHOD_MANUAL = "manual"
+
+# Tuya SmartLife / Tuya App QR-code sharing credentials (same client used by HA/tuya-local)
+TUYA_SHARING_CLIENT_ID = "HA_3y9q4ak7g4ephrvke"
+TUYA_SHARING_SCHEMA = "haauthorize"
 
 TUYA_REGIONS = {
     "eu": "Central Europe (eu)",
@@ -94,7 +118,9 @@ TUYA_REGIONS = {
     "in": "India (in)",
 }
 
-DEFAULT_POLL_INTERVAL = 15
+DEFAULT_POLL_INTERVAL = 30
+DEFAULT_POLL_ONLY_INTERVAL = 15
+DEFAULT_HEARTBEAT_INTERVAL = 5
 DEFAULT_MIN_KELVIN = 2700
 DEFAULT_MAX_KELVIN = 6500
 
@@ -103,16 +129,56 @@ DEFAULT_BRIGHTNESS_MAX = 1000
 DEFAULT_COLOR_TEMP_MIN = 0
 DEFAULT_COLOR_TEMP_MAX = 1000
 
-# Protocols
+# Protocols (3.22, 3.42, 3.52 explicitly enable tinytuya device22 handling)
 PROTOCOL_AUTO = "auto"
 PROTOCOL_31 = "3.1"
+PROTOCOL_32 = "3.2"
 PROTOCOL_33 = "3.3"
 PROTOCOL_34 = "3.4"
 PROTOCOL_35 = "3.5"
-PROTOCOLS = [PROTOCOL_AUTO, PROTOCOL_33, PROTOCOL_34, PROTOCOL_35, PROTOCOL_31]
+PROTOCOL_322 = "3.22"
+PROTOCOL_342 = "3.42"
+PROTOCOL_352 = "3.52"
+PROTOCOLS = [
+    PROTOCOL_AUTO,
+    PROTOCOL_33,
+    PROTOCOL_34,
+    PROTOCOL_35,
+    PROTOCOL_31,
+    PROTOCOL_32,
+    PROTOCOL_322,
+    PROTOCOL_342,
+    PROTOCOL_352,
+]
+AUTO_PROTOCOL_CANDIDATES = [
+    PROTOCOL_33,
+    PROTOCOL_34,
+    PROTOCOL_35,
+    PROTOCOL_31,
+    PROTOCOL_32,
+    PROTOCOL_322,
+]
+
+
+def parse_protocol_version(protocol_str: str | float | None) -> tuple[float, bool]:
+    """Parse protocol string into (tinytuya_float_version, force_device22)."""
+    s = str(protocol_str or PROTOCOL_33).strip().lower()
+    if s == PROTOCOL_322:
+        return 3.3, True
+    if s == PROTOCOL_342:
+        return 3.4, True
+    if s == PROTOCOL_352:
+        return 3.5, True
+    if s == PROTOCOL_AUTO:
+        return 3.3, False
+    try:
+        return float(s), False
+    except ValueError:
+        return 3.3, False
+
 
 # Default Datapoint schema definitions
-# Modern DP layout (Type 20-24)
+# Modern DP layout (Type B: 20-25)
 DP_MODERN_POWER = "20"
 DP_MODERN_MODE = "21"
 DP_MODERN_BRIGHTNESS = "22"
@@ -120,12 +186,13 @@ DP_MODERN_COLOR_TEMP = "23"
 DP_MODERN_COLOR = "24"
 DP_MODERN_SCENE = "25"
 
-# Legacy DP layout (Type 1-5)
+# Legacy DP layout (Type A: 1-6)
 DP_LEGACY_POWER = "1"
 DP_LEGACY_MODE = "2"
 DP_LEGACY_BRIGHTNESS = "3"
 DP_LEGACY_COLOR_TEMP = "4"
 DP_LEGACY_COLOR = "5"
+DP_LEGACY_SCENE = "6"
 
 # Multi-light & Auxiliary DPs (Standard Tuya dual-channel lighting, e.g. Floor lamp + Base/Sockel)
 DP_MAIN_POWER = "101"
@@ -136,11 +203,80 @@ DP_AUX_COLOR = "105"
 DP_AUX_MODE = "106"
 DP_AUX_SCENE = "107"
 
-# Modes
+# Standard Energy Monitoring DPs (Sockets / Power Strips)
+DP_ENERGY = "17"
+DP_CURRENT = "18"
+DP_POWER = "19"
+DP_VOLTAGE = "20"
+ENERGY_FORCE_DPS = [18, 19, 20]
+
+# Standard Configuration DPs (EntityCategory.CONFIG)
+DP_DO_NOT_DISTURB = "34"
+DP_RELAY_STATUS = "38"
+DP_LIGHT_MODE = "40"
+DP_CHILD_LOCK = "41"
+DP_CHILD_LOCK_ALT = "42"
+
+RELAY_STATUS_VALUES = ("off", "on", "memory")
+LIGHT_MODE_VALUES = ("relay", "pos", "none")
+
+# Modes & Effects
 MODE_WHITE = "white"
 MODE_COLOUR = "colour"
 MODE_SCENE = "scene"
 MODE_MUSIC = "music"
+
+EFFECT_MUSIC = "Music"
+EFFECT_CUSTOM = "Custom"
+
+SCENE_LIST_RGBW_1000: dict[str, str] = {
+    "Night": "000e0d0000000000000000c80000",
+    "Read": "010e0d0000000000000003e801f4",
+    "Meeting": "020e0d0000000000000003e803e8",
+    "Leisure": "030e0d0000000000000001f401f4",
+    "Soft": "04464602007803e803e800000000464602007803e8000a00000000",
+    "Rainbow": (
+        "05464601000003e803e800000000464601007803e803e800000000"
+        "46460100f003e803e800000000"
+    ),
+    "Shine": (
+        "06464601000003e803e800000000464601007803e803e800000000"
+        "46460100f003e803e800000000"
+    ),
+    "Beautiful": (
+        "07464602000003e803e800000000464602007803e803e800000000"
+        "46460200f003e803e800000000464602003d03e803e800000000"
+        "46460200ae03e803e800000000464602011303e803e800000000"
+    ),
+}
+
+SCENE_LIST_RGB_1000: dict[str, str] = {
+    "Night": "000e0d00002e03e802cc00000000",
+    "Read": "010e0d000084000003e800000000",
+    "Working": "020e0d00001403e803e800000000",
+    "Leisure": "030e0d0000e80383031c00000000",
+    "Soft": "04464602007803e803e800000000464602007803e8000a00000000",
+    "Colorful": (
+        "05464601000003e803e800000000464601007803e803e800000000"
+        "46460100f003e803e800000000464601003d03e803e800000000"
+        "46460100ae03e803e800000000464601011303e803e800000000"
+    ),
+    "Dazzling": (
+        "06464601000003e803e800000000464601007803e803e800000000"
+        "46460100f003e803e800000000"
+    ),
+}
+
+SCENE_LIST_RGBW_255: dict[str, str] = {
+    "Night": "bd76000168ffff",
+    "Read": "fffcf70168ffff",
+    "Meeting": "cf38000168ffff",
+    "Leisure": "3855b40168ffff",
+    "Scenario 1": "scene_1",
+    "Scenario 2": "scene_2",
+    "Scenario 3": "scene_3",
+    "Scenario 4": "scene_4",
+}
 
 
 def to_bool(val: Any, default: bool = False) -> bool:

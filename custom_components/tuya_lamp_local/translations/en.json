@@ -8,6 +8,20 @@
           "discovery_method": "Setup Method"
         }
       },
+      "qr_user_code": {
+        "title": "SmartLife / Tuya App (QR Code)",
+        "description": "Open your SmartLife or Tuya Smart app, go to **Me -> Settings -> Account and Security -> User Code**, and enter your User Code below. No Tuya Developer account required. The temporary cloud session is discarded immediately after importing your local keys.",
+        "data": {
+          "user_code": "App User Code"
+        }
+      },
+      "qr_scan": {
+        "title": "Scan QR Code with SmartLife / Tuya App",
+        "description": "Open your SmartLife or Tuya Smart app, tap the **+** icon -> **Scan**, scan the QR code below and confirm the login on your phone. Then click **Submit**.",
+        "data": {
+          "qr_code": "QR Code"
+        }
+      },
       "tuya_local_key_server": {
         "title": "Tuya Local Key Add-on (Server URL)",
         "description": "Connect automatically to your running Tuya Local Key Add-on to import discovered devices.",
@@ -50,7 +64,7 @@
           "device_id": "Device ID",
           "local_key": "Local Key",
           "protocol_version": "Protocol Version",
-          "poll_interval": "Polling Interval (Seconds)"
+          "poll_interval": "Fallback Poll Interval (Seconds)"
         }
       },
       "manual": {
@@ -62,7 +76,7 @@
           "device_id": "Device ID",
           "local_key": "Local Key (16 characters)",
           "protocol_version": "Protocol Version",
-          "poll_interval": "Polling Interval (Seconds)"
+          "poll_interval": "Fallback Poll Interval (Seconds)"
         }
       }
     },
@@ -73,6 +87,7 @@
       "cannot_connect_server": "Could not connect to the Tuya Local Key add-on URL. Ensure the add-on is running or use the 'Paste Raw JSON' method.",
       "no_data_provided": "Please paste the Raw JSON text.",
       "cloud_fetch_error": "Failed to fetch devices from Tuya Cloud. Please verify your Region, Client ID, Client Secret, and Device ID.",
+      "qr_login_error": "SmartLife / Tuya QR login failed or was not confirmed yet. Please check your User Code, scan the refreshed QR code, and try again.",
       "no_devices_found": "No compatible devices were found in the response.",
       "invalid_json": "Could not parse JSON. Please check the formatting.",
       "invalid_auth": "Authentication failed with the provided Local Key."
@@ -88,9 +103,9 @@
         "title": "Configure Tuya Device",
         "description": "Select the settings category you want to adjust.",
         "menu_options": {
-          "network": "Network & Connection (IP, Key, Polling)",
-          "datapoints": "Data Points & Value Ranges (DPs, CCT, Color, Dimming)",
-          "rescan": "Rescan Device Type, Outlets & Live DPs"
+          "network": "Network & Connection (IP, Key, Local Push / Polling)",
+          "datapoints": "Data Points & Value Ranges (DPs, CCT, Color, Scenes, Energy)",
+          "rescan": "Rescan Device Type, Outlets, Sensors & Live DPs"
         }
       },
       "rescan": {
@@ -100,12 +115,14 @@
       },
       "network": {
         "title": "Network & Connection Settings",
-        "description": "Update IP address, Local Key, protocol version or polling interval.",
+        "description": "Update IP address, Local Key, protocol version, push/polling mode, or zombie-recovery reset DPs.",
         "data": {
           "host": "IP Address",
           "local_key": "Local Key",
           "protocol_version": "Protocol Version",
-          "poll_interval": "Polling Interval (Seconds)"
+          "poll_only": "Polling only (disable persistent Local Push connection)",
+          "poll_interval": "Fallback / Polling Interval (Seconds)",
+          "reset_dpids": "Reset / Refresh DP IDs (Optional, comma-separated, e.g. 18,19,20)"
         }
       },
       "datapoints": {
@@ -126,11 +143,17 @@
           "dp_color": "Color DP",
           "color_type": "Color Format / Encoding",
           "dp_mode": "Work Mode DP",
+          "dp_scene": "Scene / Effect DP (e.g. 25)",
           "dp_aux_power": "Aux / Secondary Light Switch DP (e.g. 102)",
           "dp_aux_brightness": "Aux / Secondary Light Brightness DP (e.g. 103)",
           "dp_aux_color": "Aux / Secondary Light Color DP (e.g. 105)",
           "dp_aux_color_temp": "Aux / Secondary Light Color Temp DP (CCT, e.g. 104)",
-          "dp_aux_mode": "Aux / Secondary Light Mode DP (e.g. 106)"
+          "dp_aux_mode": "Aux / Secondary Light Mode DP (e.g. 106)",
+          "dp_aux_scene": "Aux / Secondary Light Scene DP (e.g. 107)",
+          "power_scale": "Power Sensor Scale (DP 19, default 0.1 -> W)",
+          "voltage_scale": "Voltage Sensor Scale (DP 20, default 0.1 -> V)",
+          "current_scale": "Current Sensor Scale (DP 18, default 1.0 -> mA)",
+          "energy_scale": "Energy Sensor Scale (DP 17, default 0.001 -> kWh)"
         }
       }
     },

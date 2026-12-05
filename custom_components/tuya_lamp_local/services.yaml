@@ -1,0 +1,58 @@
+set_dp:
+  name: Set single Data Point (DP)
+  description: Send a single raw Tuya datapoint value directly to a configured local device.
+  fields:
+    device_id:
+      name: Device ID
+      description: Tuya Device ID (or Home Assistant Device ID) of the target device.
+      required: true
+      example: "bf1234567890abcdef"
+      selector:
+        text:
+    dp:
+      name: Datapoint ID
+      description: Numeric Tuya DP index as string or integer (e.g. "20", "1", "38").
+      required: true
+      example: "20"
+      selector:
+        text:
+    value:
+      name: Value
+      description: Value to write to the datapoint (boolean, integer, or string).
+      required: true
+      example: true
+      selector:
+        object:
+
+send_dps:
+  name: Send multiple Data Points (DPs)
+  description: Atomically send a dictionary of raw Tuya datapoint values to a configured local device.
+  fields:
+    device_id:
+      name: Device ID
+      description: Tuya Device ID (or Home Assistant Device ID) of the target device.
+      required: true
+      example: "bf1234567890abcdef"
+      selector:
+        text:
+    dps:
+      name: Datapoints map
+      description: Dictionary mapping DP IDs to their target values.
+      required: true
+      example:
+        "20": true
+        "21": "white"
+      selector:
+        object:
+
+rescan_device:
+  name: Rescan device live DPs
+  description: Force an immediate live status query and re-run automatic channel/sensor detection for a device.
+  fields:
+    device_id:
+      name: Device ID
+      description: Tuya Device ID (or Home Assistant Device ID). Leave empty to rescan all configured devices.
+      required: false
+      example: "bf1234567890abcdef"
+      selector:
+        text:
