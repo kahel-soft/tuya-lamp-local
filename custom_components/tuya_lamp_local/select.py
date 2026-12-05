@@ -38,7 +38,7 @@ async def async_setup_entry(
                         coordinator=coordinator,
                         entry=entry,
                         dp_id=dp_id,
-                        name=meta["name"],
+                        translation_key=meta.get("translation_key", meta["key"]),
                         options=list(meta["options"]),
                         icon=meta.get("icon", "mdi:tune"),
                     )
@@ -61,7 +61,7 @@ class TuyaLocalConfigSelect(CoordinatorEntity[TuyaLampCoordinator], SelectEntity
         coordinator: TuyaLampCoordinator,
         entry: ConfigEntry,
         dp_id: str,
-        name: str,
+        translation_key: str,
         options: list[str],
         icon: str = "mdi:tune",
     ) -> None:
@@ -70,7 +70,7 @@ class TuyaLocalConfigSelect(CoordinatorEntity[TuyaLampCoordinator], SelectEntity
         self.entry = entry
         self.dp_id = dp_id
         self._attr_unique_id = f"{coordinator.device_id}_select_{dp_id}"
-        self._attr_name = name
+        self._attr_translation_key = translation_key
         self._attr_options = options
         self._attr_icon = icon
 

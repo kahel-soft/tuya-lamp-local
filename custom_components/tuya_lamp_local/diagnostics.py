@@ -91,6 +91,9 @@ def _build_diagnostics(
                 if coordinator.has_aux_light
                 else None,
                 "switch_dps": dict(coordinator.switch_dps),
+                "config_select_dps": list(coordinator.config_select_dps.keys()),
+                "config_switch_dps": list(coordinator.config_switch_dps.keys()),
+                "countdown_dps": list(coordinator.countdown_dps.keys()),
                 "sensor_scales": {
                     "power": coordinator.power_scale,
                     "voltage": coordinator.voltage_scale,

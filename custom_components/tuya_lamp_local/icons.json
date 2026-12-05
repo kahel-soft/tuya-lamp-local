@@ -1,13 +1,49 @@
 {
   "entity": {
     "light": {
-      "default": {
+      "main_light": {
         "default": "mdi:lightbulb-multiple"
+      },
+      "aux_light": {
+        "default": "mdi:floor-lamp"
       }
     },
     "switch": {
-      "default": {
-        "default": "mdi:power-socket-de"
+      "child_lock": {
+        "default": "mdi:human-child"
+      },
+      "do_not_disturb": {
+        "default": "mdi:bell-sleep"
+      }
+    },
+    "sensor": {
+      "power": {
+        "default": "mdi:flash"
+      },
+      "voltage": {
+        "default": "mdi:sine-wave"
+      },
+      "current": {
+        "default": "mdi:current-ac"
+      },
+      "energy": {
+        "default": "mdi:lightning-bolt-circle"
+      }
+    },
+    "select": {
+      "relay_status": {
+        "default": "mdi:power-settings"
+      },
+      "light_mode": {
+        "default": "mdi:led-on"
+      }
+    },
+    "number": {
+      "countdown": {
+        "default": "mdi:timer-outline"
+      },
+      "countdown_channel": {
+        "default": "mdi:timer-outline"
       }
     }
   }

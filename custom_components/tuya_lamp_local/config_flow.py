@@ -1166,6 +1166,71 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Allow updating IP, Local Key, and protocol directly via HA's Reconfigure menu."""
+        errors: dict[str, str] = {}
+        entry = self.hass.config_entries.async_get_entry(self.context.get("entry_id"))
+        if entry is None:
+            return self.async_abort(reason="reconfigure_failed")
+
+        data = entry.data or {}
+        opts = entry.options or {}
+
+        if user_input is not None:
+            host = user_input[CONF_HOST].strip()
+            local_key = user_input[CONF_LOCAL_KEY].strip()
+            protocol = user_input.get(CONF_PROTOCOL_VERSION, PROTOCOL_AUTO)
+            test_data = {
+                CONF_HOST: host,
+                CONF_DEVICE_ID: data.get(CONF_DEVICE_ID, ""),
+                CONF_LOCAL_KEY: local_key,
+                CONF_PROTOCOL_VERSION: protocol,
+            }
+            success, detected_version, _ = await self.hass.async_add_executor_job(
+                _validate_connection, test_data
+            )
+            if success:
+                final_proto = detected_version or protocol
+                new_data = {
+                    **data,
+                    CONF_HOST: host,
+                    CONF_LOCAL_KEY: local_key,
+                    CONF_PROTOCOL_VERSION: final_proto,
+                }
+                new_opts = dict(opts)
+                if CONF_HOST in new_opts:
+                    new_opts[CONF_HOST] = host
+                if CONF_LOCAL_KEY in new_opts:
+                    new_opts[CONF_LOCAL_KEY] = local_key
+                if CONF_PROTOCOL_VERSION in new_opts:
+                    new_opts[CONF_PROTOCOL_VERSION] = final_proto
+                self.hass.config_entries.async_update_entry(
+                    entry, data=new_data, options=new_opts
+                )
+                await self.hass.config_entries.async_reload(entry.entry_id)
+                return self.async_abort(reason="reconfigure_successful")
+            errors["base"] = "cannot_connect"
+
+        current_host = opts.get(CONF_HOST, data.get(CONF_HOST, ""))
+        current_key = opts.get(CONF_LOCAL_KEY, data.get(CONF_LOCAL_KEY, ""))
+        current_proto = opts.get(
+            CONF_PROTOCOL_VERSION, data.get(CONF_PROTOCOL_VERSION, PROTOCOL_AUTO)
+        )
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_HOST, default=current_host): str,
+                vol.Required(CONF_LOCAL_KEY, default=current_key): str,
+                vol.Optional(CONF_PROTOCOL_VERSION, default=current_proto): vol.In(PROTOCOLS),
+            }
+        )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=schema,
+            errors=errors,
+        )
+
 
 class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
     """Handle options flow for tweaking Tuya lamp settings in the Web UI."""
@@ -1204,10 +1269,8 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
             return self.async_create_entry(title="", data=new_opts)
 
         try:
-            status_data = await self.hass.async_add_executor_job(coordinator._sync_fetch_status)
-            dps = status_data.get("dps", {})
-            coordinator._detect_datapoint_layout(dps)
-            coordinator.async_set_updated_data(status_data)
+            status_data = await coordinator.async_rescan_live()
+            dps = status_data.get("dps", {}) if isinstance(status_data, dict) else {}
         except Exception as err:
             _LOGGER.error("Rescan failed for device %s: %s", coordinator.device_id, err)
             return self.async_abort(reason="cannot_connect")
@@ -1215,11 +1278,26 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
         if coordinator.is_switch:
             dev_type_str = "Steckdose / Smart Plug" if coordinator.is_socket else "Schalter / Switch"
             sources = [f"{label} (DP {dp})" for dp, label in coordinator.switch_dps.items()]
+            energy_found = [
+                f"DP {dp}"
+                for dp in ("17", "18", "19", "20")
+                if dp not in coordinator.switch_dps
+                and isinstance(dps.get(dp), (int, float))
+                and not isinstance(dps.get(dp), bool)
+            ]
+            if energy_found:
+                sources.append(f"Energy Sensors ({', '.join(energy_found)})")
         else:
             dev_type_str = "Lampe / Lighting"
             sources = ["Hauptlicht (Main Light)"]
             if coordinator.has_aux_light:
                 sources.append("Sockel / Base (Zusatzlicht - DP 102/103/105)")
+
+        if coordinator.countdown_dps:
+            sources.append(f"Countdown (DP {', '.join(coordinator.countdown_dps.keys())})")
+        if coordinator.config_select_dps or coordinator.config_switch_dps:
+            cfg_dps = [*coordinator.config_select_dps.keys(), *coordinator.config_switch_dps.keys()]
+            sources.append(f"Config (DP {', '.join(cfg_dps)})")
 
         dps_summary = " | ".join(
             f"DP {k}: {v}"

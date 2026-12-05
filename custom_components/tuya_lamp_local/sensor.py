@@ -155,7 +155,7 @@ class TuyaLocalEnergySensor(CoordinatorEntity[TuyaLampCoordinator], SensorEntity
         self.entry = entry
         self.spec = spec
         self._attr_unique_id = f"{coordinator.device_id}_sensor_{spec.dp_id}"
-        self._attr_name = spec.name
+        self._attr_translation_key = spec.key
         self._attr_device_class = spec.device_class
         self._attr_state_class = spec.state_class
         self._attr_native_unit_of_measurement = spec.unit

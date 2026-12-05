@@ -81,7 +81,7 @@ async def async_setup_entry(
                         coordinator,
                         entry,
                         dp_id=dp_id,
-                        name=meta["name"],
+                        translation_key=meta.get("translation_key", meta["key"]),
                         icon=meta.get("icon", "mdi:cog"),
                     )
                 )
@@ -170,7 +170,7 @@ class TuyaLocalConfigSwitch(CoordinatorEntity[TuyaLampCoordinator], SwitchEntity
         coordinator: TuyaLampCoordinator,
         entry: ConfigEntry,
         dp_id: str,
-        name: str,
+        translation_key: str,
         icon: str = "mdi:cog",
     ) -> None:
         """Initialize the config switch entity."""
@@ -178,7 +178,7 @@ class TuyaLocalConfigSwitch(CoordinatorEntity[TuyaLampCoordinator], SwitchEntity
         self.entry = entry
         self.dp_id = dp_id
         self._attr_unique_id = f"{coordinator.device_id}_config_switch_{dp_id}"
-        self._attr_name = name
+        self._attr_translation_key = translation_key
         self._attr_icon = icon
 
         model_type = (

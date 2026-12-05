@@ -84,6 +84,8 @@ from .const import (
     DP_AUX_SCENE,
     DP_CHILD_LOCK,
     DP_CHILD_LOCK_ALT,
+    DP_COUNTDOWN_LIGHT,
+    DP_COUNTDOWN_SOCKET_1,
     DP_CURRENT,
     DP_DO_NOT_DISTURB,
     DP_ENERGY,
@@ -266,6 +268,7 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.switch_dps: dict[str, str] = {}
         self.config_select_dps: dict[str, dict[str, Any]] = {}
         self.config_switch_dps: dict[str, dict[str, Any]] = {}
+        self.countdown_dps: dict[str, dict[str, Any]] = {}
         self.force_dps: list[int] = list(self.reset_dpids)
 
         # Socket lock & command coalescing: Tuya devices only allow 1 concurrent connection
@@ -341,6 +344,8 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     fmt = {}
 
             if code in ("bright_value", "bright_value_v2"):
+                if not self.custom_dp_brightness and not self.disabled_dp_brightness and entry.get("id") is not None:
+                    self.custom_dp_brightness = str(entry["id"])
                 if CONF_BRIGHTNESS_MIN not in opts and "min" in fmt:
                     try:
                         self.brightness_min = int(fmt["min"])
@@ -352,6 +357,8 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     except (ValueError, TypeError):
                         pass
             elif code in ("temp_value", "temp_value_v2"):
+                if not self.custom_dp_color_temp and not self.disabled_dp_color_temp and entry.get("id") is not None:
+                    self.custom_dp_color_temp = str(entry["id"])
                 if CONF_COLOR_TEMP_MIN not in opts and "min" in fmt:
                     try:
                         self.color_temp_min = int(fmt["min"])
@@ -362,6 +369,20 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self.color_temp_max = int(fmt["max"])
                     except (ValueError, TypeError):
                         pass
+            elif code in ("colour_data", "colour_data_v2"):
+                if not self.custom_dp_color and not self.disabled_dp_color and entry.get("id") is not None:
+                    self.custom_dp_color = str(entry["id"])
+                if CONF_COLOR_TYPE not in opts:
+                    if code == "colour_data_v2":
+                        self.color_type = COLOR_TYPE_HSV_HEX_12
+                    elif code == "colour_data":
+                        self.color_type = COLOR_TYPE_RGBHSV_HEX_14
+            elif code == "work_mode":
+                if not self.custom_dp_mode and not self.disabled_dp_mode and entry.get("id") is not None:
+                    self.custom_dp_mode = str(entry["id"])
+            elif code in ("scene_data", "scene_data_v2"):
+                if not self.custom_dp_scene and not self.disabled_dp_scene and entry.get("id") is not None:
+                    self.custom_dp_scene = str(entry["id"])
             elif code == "cur_power" and CONF_POWER_SCALE not in opts and "scale" in fmt:
                 try:
                     self.power_scale = float(10 ** (-int(fmt["scale"])))
@@ -598,9 +619,10 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if dp_int not in self.force_dps:
                         self.force_dps.append(dp_int)
 
-        # 2. Config select DPs (relay_status, light_mode)
+        # 2. Config select, switch, and countdown DPs
         self.config_select_dps = {}
         self.config_switch_dps = {}
+        self.countdown_dps = {}
 
         # Build lookup from imported datamodel if available
         dm_by_id: dict[str, dict[str, Any]] = {}
@@ -608,30 +630,65 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if isinstance(item, dict) and item.get("id") is not None:
                 dm_by_id[str(item["id"])] = item
 
+        def _extract_enum_range(dm_entry: dict[str, Any] | None, defaults: tuple[str, ...]) -> list[str]:
+            if isinstance(dm_entry, dict):
+                fmt_raw = dm_entry.get("format")
+                fmt: dict[str, Any] = {}
+                if isinstance(fmt_raw, dict):
+                    fmt = fmt_raw
+                elif isinstance(fmt_raw, str) and fmt_raw.strip().startswith("{"):
+                    try:
+                        fmt = json.loads(fmt_raw)
+                    except Exception:
+                        fmt = {}
+                rng = fmt.get("range")
+                if isinstance(rng, list) and rng:
+                    return [str(x).strip().lower() for x in rng if str(x).strip()]
+            return list(defaults)
+
+        def _extract_int_max(dm_entry: dict[str, Any] | None, default_max: int = 86400) -> int:
+            if isinstance(dm_entry, dict):
+                fmt_raw = dm_entry.get("format")
+                fmt: dict[str, Any] = {}
+                if isinstance(fmt_raw, dict):
+                    fmt = fmt_raw
+                elif isinstance(fmt_raw, str) and fmt_raw.strip().startswith("{"):
+                    try:
+                        fmt = json.loads(fmt_raw)
+                    except Exception:
+                        fmt = {}
+                if "max" in fmt:
+                    try:
+                        return max(60, int(fmt["max"]))
+                    except (ValueError, TypeError):
+                        pass
+            return default_max
+
         # Relay power-on status (DP 38 or datamodel dpCode == relay_status)
         for dp_id, val in dps.items():
-            dm_code = str(dm_by_id.get(dp_id, {}).get("name") or "").lower()
+            dm_entry = dm_by_id.get(dp_id)
+            dm_code = str((dm_entry or {}).get("name") or "").lower()
             if (dp_id == DP_RELAY_STATUS or dm_code == "relay_status") and isinstance(val, str):
                 low_val = val.lower()
-                if low_val in RELAY_STATUS_VALUES or dm_code == "relay_status":
-                    options = list(RELAY_STATUS_VALUES)
+                options = _extract_enum_range(dm_entry, RELAY_STATUS_VALUES)
+                if low_val in options or dm_code == "relay_status":
                     if low_val not in options:
                         options.append(low_val)
                     self.config_select_dps[dp_id] = {
                         "key": "relay_status",
-                        "name": "Einschaltverhalten",
+                        "translation_key": "relay_status",
                         "icon": "mdi:power-settings",
                         "options": options,
                     }
             elif (dp_id == DP_LIGHT_MODE or dm_code == "light_mode") and isinstance(val, str):
                 low_val = val.lower()
-                if low_val in LIGHT_MODE_VALUES or dm_code == "light_mode":
-                    options = list(LIGHT_MODE_VALUES)
+                options = _extract_enum_range(dm_entry, LIGHT_MODE_VALUES)
+                if low_val in options or dm_code == "light_mode":
                     if low_val not in options:
                         options.append(low_val)
                     self.config_select_dps[dp_id] = {
                         "key": "light_mode",
-                        "name": "Status-LED",
+                        "translation_key": "light_mode",
                         "icon": "mdi:led-on",
                         "options": options,
                     }
@@ -639,7 +696,7 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if self.device_type == DEVICE_TYPE_LIGHT or dm_code == "do_not_disturb":
                     self.config_switch_dps[dp_id] = {
                         "key": "do_not_disturb",
-                        "name": "Nicht stören (Power-Memory)",
+                        "translation_key": "do_not_disturb",
                         "icon": "mdi:bell-sleep",
                     }
             elif (
@@ -649,8 +706,29 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if dp_id not in self.switch_dps:
                     self.config_switch_dps[dp_id] = {
                         "key": "child_lock",
-                        "name": "Kindersicherung",
+                        "translation_key": "child_lock",
                         "icon": "mdi:human-child",
+                    }
+            elif isinstance(val, int) and not isinstance(val, bool):
+                is_light_countdown = self.device_type == DEVICE_TYPE_LIGHT and (
+                    dp_id == DP_COUNTDOWN_LIGHT or dm_code.startswith("countdown")
+                )
+                is_socket_countdown = self.device_type == DEVICE_TYPE_SWITCH and (
+                    dp_id == DP_COUNTDOWN_SOCKET_1
+                    or dm_code.startswith("countdown")
+                    or (len(self.switch_dps) > 1 and dp_id in ("9", "10", "11", "12", "13", "14", "15"))
+                )
+                if (is_light_countdown or is_socket_countdown) and dp_id not in self.switch_dps:
+                    suffix = ""
+                    if is_socket_countdown and len(self.switch_dps) > 1 and dp_id.isdigit() and 9 <= int(dp_id) <= 15:
+                        idx = int(dp_id) - 8
+                        suffix = f" {idx}"
+                    self.countdown_dps[dp_id] = {
+                        "key": f"countdown_{dp_id}",
+                        "translation_key": "countdown",
+                        "suffix": suffix,
+                        "max_value": _extract_int_max(dm_entry, 86400),
+                        "icon": "mdi:timer-outline",
                     }
 
     def _detect_datapoint_layout(self, dps: dict[str, Any]) -> None:
@@ -895,17 +973,26 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.dp_aux_color_temp = self.custom_dp_aux_color_temp or DP_AUX_COLOR_TEMP
             self.dp_aux_scene = self.custom_dp_aux_scene or DP_AUX_SCENE
 
+            has_reported_aux_dps = any(
+                dp in dps
+                for dp in (
+                    DP_AUX_BRIGHTNESS,
+                    DP_AUX_COLOR_TEMP,
+                    DP_AUX_COLOR,
+                    DP_AUX_MODE,
+                )
+            )
             self.has_aux_brightness = bool(
                 self.custom_dp_aux_brightness
                 or (self.dp_aux_brightness and self.dp_aux_brightness in dps)
                 or DP_AUX_BRIGHTNESS in dps
-                or True
+                or not has_reported_aux_dps
             )
             self.has_aux_color = bool(
-                self.custom_dp_color
+                self.custom_dp_aux_color
                 or (self.dp_aux_color and self.dp_aux_color in dps)
                 or DP_AUX_COLOR in dps
-                or True
+                or not has_reported_aux_dps
             )
             self.has_aux_color_temp = bool(
                 self.custom_dp_aux_color_temp
@@ -964,10 +1051,7 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._push_task = None
 
     def _sync_socket_wait_readable(self, device: tinytuya.BulbDevice, timeout: float = 0.25) -> bool | None:
-        """Wait briefly for incoming bytes on persistent socket without blocking outgoing commands.
-
-        Returns True if readable, False if idle timeout, or None if socket is closed/unavailable.
-        """
+        """Fallback blocking select() for platforms without asyncio loop.add_reader()."""
         sock = getattr(device, "socket", None)
         if not isinstance(sock, socket.socket):
             return None
@@ -978,6 +1062,45 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return bool(readable)
         except Exception:
             return None
+
+    async def _async_wait_socket_readable(
+        self, device: tinytuya.BulbDevice, timeout: float
+    ) -> bool | None:
+        """Wait for incoming bytes using zero-thread asyncio loop.add_reader() (epoll on Linux/HOAS).
+
+        Returns True if readable, False on timeout, or None if socket is closed/unavailable.
+        """
+        sock = getattr(device, "socket", None)
+        if not isinstance(sock, socket.socket):
+            return None
+        try:
+            fd = sock.fileno()
+            if fd < 0:
+                return None
+        except Exception:
+            return None
+
+        loop = asyncio.get_running_loop()
+        ready_event = asyncio.Event()
+        try:
+            loop.add_reader(fd, ready_event.set)
+        except (NotImplementedError, AttributeError, RuntimeError):
+            return await self.hass.async_add_executor_job(
+                self._sync_socket_wait_readable, device, min(timeout, 0.25)
+            )
+        except Exception:
+            return None
+
+        try:
+            await asyncio.wait_for(ready_event.wait(), timeout=max(0.05, timeout))
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            try:
+                loop.remove_reader(fd)
+            except Exception:
+                pass
 
     def _sync_receive_push_frame(self, device: tinytuya.BulbDevice) -> dict[str, Any] | None:
         """Read a single frame from an already-readable persistent socket."""
@@ -1041,9 +1164,13 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._record_failure()
                     continue
 
-                # Non-blocking wait outside the command lock so slider bursts stay instant
-                readable = await self.hass.async_add_executor_job(
-                    self._sync_socket_wait_readable, device, 0.25
+                # Zero-thread epoll wait outside the command lock until data arrives or heartbeat is due
+                time_until_hb = max(
+                    0.1,
+                    DEFAULT_HEARTBEAT_INTERVAL - (time.monotonic() - self._last_heartbeat),
+                )
+                readable = await self._async_wait_socket_readable(
+                    device, min(time_until_hb, 1.0)
                 )
                 if not self._push_running:
                     break

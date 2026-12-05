@@ -1,0 +1,42 @@
+name: Validate & Test
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    name: Unit Tests (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio tinytuya pyyaml
+      - name: Validate JSON and YAML syntax
+        run: |
+          python -c "import json, yaml, pathlib; p=pathlib.Path('custom_components/tuya_lamp_local'); [json.loads(f.read_text(encoding='utf-8')) for f in p.rglob('*.json')]; [yaml.safe_load(f.read_text(encoding='utf-8')) for f in p.rglob('*.yaml')]; print('JSON & YAML OK')"
+      - name: Run pytest
+        run: pytest -v
+
+  hassfest:
+    name: Home Assistant Hassfest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: home-assistant/actions/hassfest@master
+
+  hacs:
+    name: HACS Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hacs/action@main
+        with:
+          category: integration

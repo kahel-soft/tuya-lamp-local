@@ -1,6 +1,7 @@
 """Home Assistant Light platform for Tuya Local Lamp."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -10,6 +11,7 @@ from homeassistant.components.light import (
     ATTR_EFFECT,
     ATTR_HS_COLOR,
     ATTR_RGB_COLOR,
+    ATTR_TRANSITION,
     ATTR_WHITE,
     ColorMode,
     LightEntity,
@@ -126,6 +128,7 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
         super().__init__(coordinator)
         self.entry = entry
         self._restored_is_on: bool | None = None
+        self._transition_task: asyncio.Task[None] | None = None
         self._attr_unique_id = f"{coordinator.device_id}_light"
 
         self._attr_device_info = DeviceInfo(
@@ -135,6 +138,17 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
             model=f"Wi-Fi Smart Lamp (Protocol {coordinator.protocol_str})",
         )
 
+    def _cancel_transition(self) -> None:
+        """Cancel any active software fade transition."""
+        if self._transition_task is not None and not self._transition_task.done():
+            self._transition_task.cancel()
+        self._transition_task = None
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel running transition when entity is unloaded."""
+        self._cancel_transition()
+        await super().async_will_remove_from_hass()
+
     async def async_added_to_hass(self) -> None:
         """Restore previous state until live device data arrives."""
         await super().async_added_to_hass()
@@ -143,10 +157,15 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
             self._restored_is_on = last_state.state == STATE_ON
 
     @property
-    def name(self) -> str | None:
-        """Return entity name. If device has multiple light sources, label as 'Hauptlicht'."""
+    def translation_key(self) -> str | None:
+        """Use localized 'Main Light' / 'Hauptlicht' name only on multi-channel fixtures."""
         if self.coordinator.has_aux_light:
-            return "Hauptlicht"
+            return "main_light"
+        return None
+
+    @property
+    def name(self) -> str | None:
+        """Return None for single lights (device name is used); translated key for dual fixtures."""
         return None
 
     @property
@@ -197,12 +216,15 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
 
     @property
     def supported_features(self) -> LightEntityFeature:
-        """Return supported light features (Effect/Scene when mode or scene DP exists)."""
+        """Return supported light features (Effect/Scene and smooth software Transition)."""
+        features = LightEntityFeature(0)
         if self.coordinator.dp_mode and (
             self.coordinator.dp_scene or self.coordinator.has_color
         ):
-            return LightEntityFeature.EFFECT
-        return LightEntityFeature(0)
+            features |= LightEntityFeature.EFFECT
+        if self.coordinator.has_brightness or self.coordinator.has_color_temp:
+            features |= LightEntityFeature.TRANSITION
+        return features
 
     @property
     def effect_list(self) -> list[str] | None:
@@ -403,7 +425,57 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
         return None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the main lamp on with requested parameters."""
+        """Turn the main lamp on with requested parameters (supports smooth transition)."""
+        self._cancel_transition()
+        transition = kwargs.pop(ATTR_TRANSITION, None)
+        if (
+            transition is not None
+            and float(transition) > 0.4
+            and (ATTR_BRIGHTNESS in kwargs or ATTR_COLOR_TEMP_KELVIN in kwargs)
+            and ATTR_EFFECT not in kwargs
+        ):
+            duration = min(float(transition), 300.0)
+            steps = max(2, min(20, int(round(duration * 2.5))))
+            interval = duration / steps
+            start_bright = self.brightness if self.is_on else 1
+            if start_bright is None:
+                start_bright = 1
+            target_bright = kwargs.get(ATTR_BRIGHTNESS)
+            start_kelvin = self.color_temp_kelvin or self.coordinator.min_kelvin
+            target_kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+            base_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k not in (ATTR_BRIGHTNESS, ATTR_COLOR_TEMP_KELVIN)
+            }
+
+            async def _fade() -> None:
+                try:
+                    for idx in range(1, steps + 1):
+                        ratio = idx / steps
+                        step_kw = dict(base_kwargs) if idx == 1 else {}
+                        if target_bright is not None:
+                            step_kw[ATTR_BRIGHTNESS] = max(
+                                1,
+                                min(255, int(round(start_bright + (target_bright - start_bright) * ratio))),
+                            )
+                        if target_kelvin is not None:
+                            step_kw[ATTR_COLOR_TEMP_KELVIN] = int(
+                                round(start_kelvin + (target_kelvin - start_kelvin) * ratio)
+                            )
+                        await self._async_apply_turn_on(**step_kw)
+                        if idx < steps:
+                            await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    return
+
+            self._transition_task = asyncio.create_task(_fade())
+            return
+
+        await self._async_apply_turn_on(**kwargs)
+
+    async def _async_apply_turn_on(self, **kwargs: Any) -> None:
+        """Construct and transmit the DP payload for turning the main lamp on."""
         payload: dict[str, Any] = {
             self.coordinator.dp_power: True
         }
@@ -584,7 +656,34 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
         await self.coordinator.async_send_dps(payload)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the main lamp off."""
+        """Turn the main lamp off (supports smooth fade-out transition)."""
+        self._cancel_transition()
+        transition = kwargs.get(ATTR_TRANSITION)
+        if transition is not None and float(transition) > 0.4 and self.is_on and self.coordinator.has_brightness:
+            duration = min(float(transition), 300.0)
+            steps = max(2, min(15, int(round(duration * 2.5))))
+            interval = duration / steps
+            start_bright = self.brightness or 255
+
+            async def _fade_off() -> None:
+                try:
+                    for idx in range(1, steps):
+                        ratio = 1.0 - (idx / steps)
+                        b_val = max(1, int(round(start_bright * ratio)))
+                        await self._async_apply_turn_on(brightness=b_val)
+                        await asyncio.sleep(interval)
+                    payload: dict[str, Any] = {self.coordinator.dp_power: False}
+                    if self.coordinator.dp_master_power and self.coordinator.has_aux_light:
+                        aux_is_on = to_bool(self._get_dp(self.coordinator.dp_aux_power, False))
+                        if not aux_is_on:
+                            payload[self.coordinator.dp_master_power] = False
+                    await self.coordinator.async_send_dps(payload)
+                except asyncio.CancelledError:
+                    return
+
+            self._transition_task = asyncio.create_task(_fade_off())
+            return
+
         payload: dict[str, Any] = {self.coordinator.dp_power: False}
         if self.coordinator.dp_master_power and self.coordinator.has_aux_light:
             aux_is_on = to_bool(self._get_dp(self.coordinator.dp_aux_power, False))
@@ -597,6 +696,7 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
     """Representation of an auxiliary Tuya Local Lamp light (Sockel / Base / Secondary light)."""
 
     _attr_has_entity_name = True
+    _attr_translation_key = "aux_light"
     _attr_icon = "mdi:floor-lamp"
 
     def __init__(self, coordinator: TuyaLampCoordinator, entry: ConfigEntry) -> None:
@@ -604,6 +704,7 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
         super().__init__(coordinator)
         self.entry = entry
         self._restored_is_on: bool | None = None
+        self._transition_task: asyncio.Task[None] | None = None
         self._attr_unique_id = f"{coordinator.device_id}_aux"
 
         self._attr_device_info = DeviceInfo(
@@ -613,17 +714,23 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
             model=f"Wi-Fi Smart Lamp (Protocol {coordinator.protocol_str})",
         )
 
+    def _cancel_transition(self) -> None:
+        """Cancel any active software fade transition."""
+        if self._transition_task is not None and not self._transition_task.done():
+            self._transition_task.cancel()
+        self._transition_task = None
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel running transition when entity is unloaded."""
+        self._cancel_transition()
+        await super().async_will_remove_from_hass()
+
     async def async_added_to_hass(self) -> None:
         """Restore previous state until live device data arrives."""
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
         if last_state is not None:
             self._restored_is_on = last_state.state == STATE_ON
-
-    @property
-    def name(self) -> str | None:
-        """Return entity name for the auxiliary light."""
-        return "Sockel"
 
     @property
     def _dps(self) -> dict[str, Any]:
@@ -684,11 +791,14 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
     @property
     def supported_features(self) -> LightEntityFeature:
         """Return supported features for the auxiliary light."""
+        features = LightEntityFeature(0)
         if self.coordinator.dp_aux_mode and (
             self.coordinator.dp_aux_scene or self.coordinator.has_aux_color
         ):
-            return LightEntityFeature.EFFECT
-        return LightEntityFeature(0)
+            features |= LightEntityFeature.EFFECT
+        if self.coordinator.has_aux_brightness or self.coordinator.has_aux_color_temp:
+            features |= LightEntityFeature.TRANSITION
+        return features
 
     @property
     def effect_list(self) -> list[str] | None:
@@ -867,7 +977,57 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
         return None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the auxiliary light on with requested parameters."""
+        """Turn the auxiliary light on with requested parameters (supports smooth transition)."""
+        self._cancel_transition()
+        transition = kwargs.pop(ATTR_TRANSITION, None)
+        if (
+            transition is not None
+            and float(transition) > 0.4
+            and (ATTR_BRIGHTNESS in kwargs or ATTR_COLOR_TEMP_KELVIN in kwargs)
+            and ATTR_EFFECT not in kwargs
+        ):
+            duration = min(float(transition), 300.0)
+            steps = max(2, min(20, int(round(duration * 2.5))))
+            interval = duration / steps
+            start_bright = self.brightness if self.is_on else 1
+            if start_bright is None:
+                start_bright = 1
+            target_bright = kwargs.get(ATTR_BRIGHTNESS)
+            start_kelvin = self.color_temp_kelvin or self.coordinator.min_kelvin
+            target_kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+            base_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k not in (ATTR_BRIGHTNESS, ATTR_COLOR_TEMP_KELVIN)
+            }
+
+            async def _fade() -> None:
+                try:
+                    for idx in range(1, steps + 1):
+                        ratio = idx / steps
+                        step_kw = dict(base_kwargs) if idx == 1 else {}
+                        if target_bright is not None:
+                            step_kw[ATTR_BRIGHTNESS] = max(
+                                1,
+                                min(255, int(round(start_bright + (target_bright - start_bright) * ratio))),
+                            )
+                        if target_kelvin is not None:
+                            step_kw[ATTR_COLOR_TEMP_KELVIN] = int(
+                                round(start_kelvin + (target_kelvin - start_kelvin) * ratio)
+                            )
+                        await self._async_apply_turn_on(**step_kw)
+                        if idx < steps:
+                            await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    return
+
+            self._transition_task = asyncio.create_task(_fade())
+            return
+
+        await self._async_apply_turn_on(**kwargs)
+
+    async def _async_apply_turn_on(self, **kwargs: Any) -> None:
+        """Construct and transmit the DP payload for turning the auxiliary light on."""
         payload: dict[str, Any] = {
             self.coordinator.dp_aux_power: True
         }
@@ -1002,7 +1162,34 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
         await self.coordinator.async_send_dps(payload)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the auxiliary light off."""
+        """Turn the auxiliary light off (supports smooth fade-out transition)."""
+        self._cancel_transition()
+        transition = kwargs.get(ATTR_TRANSITION)
+        if transition is not None and float(transition) > 0.4 and self.is_on and self.coordinator.has_aux_brightness:
+            duration = min(float(transition), 300.0)
+            steps = max(2, min(15, int(round(duration * 2.5))))
+            interval = duration / steps
+            start_bright = self.brightness or 255
+
+            async def _fade_off() -> None:
+                try:
+                    for idx in range(1, steps):
+                        ratio = 1.0 - (idx / steps)
+                        b_val = max(1, int(round(start_bright * ratio)))
+                        await self._async_apply_turn_on(brightness=b_val)
+                        await asyncio.sleep(interval)
+                    payload: dict[str, Any] = {self.coordinator.dp_aux_power: False}
+                    if self.coordinator.dp_master_power:
+                        main_is_on = to_bool(self._get_dp(self.coordinator.dp_power, False))
+                        if not main_is_on:
+                            payload[self.coordinator.dp_master_power] = False
+                    await self.coordinator.async_send_dps(payload)
+                except asyncio.CancelledError:
+                    return
+
+            self._transition_task = asyncio.create_task(_fade_off())
+            return
+
         payload: dict[str, Any] = {self.coordinator.dp_aux_power: False}
         if self.coordinator.dp_master_power:
             main_is_on = to_bool(self._get_dp(self.coordinator.dp_power, False))

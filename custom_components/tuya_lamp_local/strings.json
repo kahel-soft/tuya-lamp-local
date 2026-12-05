@@ -78,6 +78,15 @@
           "protocol_version": "Protocol Version",
           "poll_interval": "Fallback Poll Interval (Seconds)"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Tuya Device",
+        "description": "Update the local IP address, Local Key, or protocol version for this device.",
+        "data": {
+          "host": "IP Address",
+          "local_key": "Local Key",
+          "protocol_version": "Protocol Version"
+        }
       }
     },
     "error": {
@@ -94,7 +103,9 @@
     },
     "abort": {
       "already_configured": "This Tuya device is already configured in Home Assistant.",
-      "all_devices_configured": "All discovered devices from your account are already configured in Home Assistant."
+      "all_devices_configured": "All discovered devices from your account are already configured in Home Assistant.",
+      "reconfigure_successful": "Device connection settings were updated successfully.",
+      "reconfigure_failed": "Could not find the configuration entry to reconfigure."
     }
   },
   "options": {
@@ -159,6 +170,64 @@
     },
     "error": {
       "cannot_connect": "Connection test failed with the updated parameters. Changes were not saved."
+    }
+  },
+  "entity": {
+    "light": {
+      "main_light": {
+        "name": "Main Light"
+      },
+      "aux_light": {
+        "name": "Base Light"
+      }
+    },
+    "switch": {
+      "child_lock": {
+        "name": "Child Lock"
+      },
+      "do_not_disturb": {
+        "name": "Do Not Disturb (Power Memory)"
+      }
+    },
+    "sensor": {
+      "power": {
+        "name": "Power"
+      },
+      "voltage": {
+        "name": "Voltage"
+      },
+      "current": {
+        "name": "Current"
+      },
+      "energy": {
+        "name": "Energy"
+      }
+    },
+    "select": {
+      "relay_status": {
+        "name": "Power-On Behavior",
+        "state": {
+          "off": "Off",
+          "on": "On",
+          "memory": "Last State (Memory)"
+        }
+      },
+      "light_mode": {
+        "name": "Status LED",
+        "state": {
+          "relay": "Follow Relay",
+          "pos": "Indicate Position (Inverted)",
+          "none": "Off"
+        }
+      }
+    },
+    "number": {
+      "countdown": {
+        "name": "Countdown Timer"
+      },
+      "countdown_channel": {
+        "name": "Countdown Timer {channel}"
+      }
     }
   }
 }

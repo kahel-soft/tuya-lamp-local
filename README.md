@@ -213,6 +213,7 @@ custom_components/tuya_lamp_local/
 ├── switch.py             # Switch-Plattform (Steckdosen, Leisten, Config-Switches & Restore)
 ├── sensor.py             # Sensor-Plattform (Leistung W, Spannung V, Strom mA, Energie kWh)
 ├── select.py             # Select-Plattform (Einschaltverhalten relay_status, Status-LED light_mode)
+├── number.py             # Number-Plattform (Hardware-Countdown-Timer in Sekunden)
 ├── diagnostics.py        # Home Assistant Diagnose-Export mit automatischer Redaction
 ├── services.yaml         # HA-Services (set_dp, send_dps, rescan_device)
 ├── icons.json            # MDI-Icon-Definitionen

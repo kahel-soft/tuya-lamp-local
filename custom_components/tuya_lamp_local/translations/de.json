@@ -78,6 +78,15 @@
           "protocol_version": "Protokollversion (auto empfohlen)",
           "poll_interval": "Fallback-Abfrageintervall (Sekunden)"
         }
+      },
+      "reconfigure": {
+        "title": "Tuya-Gerät neu konfigurieren",
+        "description": "Aktualisiere IP-Adresse, Local Key oder Protokollversion für dieses Gerät.",
+        "data": {
+          "host": "IP-Adresse",
+          "local_key": "Lokaler Schlüssel (Local Key)",
+          "protocol_version": "Protokollversion"
+        }
       }
     },
     "error": {
@@ -94,7 +103,9 @@
     },
     "abort": {
       "already_configured": "Dieses Tuya-Gerät ist bereits in Home Assistant eingerichtet.",
-      "all_devices_configured": "Alle gefundenen Geräte aus deinem Konto sind bereits in Home Assistant eingerichtet."
+      "all_devices_configured": "Alle gefundenen Geräte aus deinem Konto sind bereits in Home Assistant eingerichtet.",
+      "reconfigure_successful": "Verbindungsdaten wurden erfolgreich aktualisiert.",
+      "reconfigure_failed": "Der zu aktualisierende Konfigurationseintrag wurde nicht gefunden."
     }
   },
   "options": {
@@ -159,6 +170,64 @@
     },
     "error": {
       "cannot_connect": "Verbindungstest mit den geänderten Daten fehlgeschlagen. Die Einstellungen wurden nicht gespeichert."
+    }
+  },
+  "entity": {
+    "light": {
+      "main_light": {
+        "name": "Hauptlicht"
+      },
+      "aux_light": {
+        "name": "Sockel"
+      }
+    },
+    "switch": {
+      "child_lock": {
+        "name": "Kindersicherung"
+      },
+      "do_not_disturb": {
+        "name": "Nicht stören (Power-Memory)"
+      }
+    },
+    "sensor": {
+      "power": {
+        "name": "Leistung"
+      },
+      "voltage": {
+        "name": "Spannung"
+      },
+      "current": {
+        "name": "Strom"
+      },
+      "energy": {
+        "name": "Energie"
+      }
+    },
+    "select": {
+      "relay_status": {
+        "name": "Einschaltverhalten",
+        "state": {
+          "off": "Aus",
+          "on": "Ein",
+          "memory": "Letzter Zustand (Memory)"
+        }
+      },
+      "light_mode": {
+        "name": "Status-LED",
+        "state": {
+          "relay": "Wie Relais",
+          "pos": "Positionsanzeige (invertiert)",
+          "none": "Aus"
+        }
+      }
+    },
+    "number": {
+      "countdown": {
+        "name": "Countdown-Timer"
+      },
+      "countdown_channel": {
+        "name": "Countdown-Timer {channel}"
+      }
     }
   }
 }

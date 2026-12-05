@@ -26,6 +26,7 @@ from custom_components.tuya_lamp_local.coordinator import TuyaLampCoordinator
 from custom_components.tuya_lamp_local.diagnostics import async_get_config_entry_diagnostics
 from custom_components.tuya_lamp_local.discovery import TuyaDHCPDiscoveryManager
 from custom_components.tuya_lamp_local.light import EFFECT_OFF, TuyaLocalAuxLight, TuyaLocalLight
+from custom_components.tuya_lamp_local.number import TuyaLocalCountdownNumber
 from custom_components.tuya_lamp_local.select import TuyaLocalConfigSelect
 from custom_components.tuya_lamp_local.sensor import ENERGY_SENSOR_SPECS, TuyaLocalEnergySensor
 from custom_components.tuya_lamp_local.switch import TuyaLocalConfigSwitch, TuyaLocalSwitch
@@ -229,7 +230,7 @@ async def test_config_select_and_config_switch_entities():
         coord,
         entry,
         dp_id="38",
-        name=coord.config_select_dps["38"]["name"],
+        translation_key=coord.config_select_dps["38"]["translation_key"],
         options=coord.config_select_dps["38"]["options"],
     )
     assert sel.current_option == "memory"
@@ -240,7 +241,7 @@ async def test_config_select_and_config_switch_entities():
         coord,
         entry,
         dp_id="41",
-        name=coord.config_switch_dps["41"]["name"],
+        translation_key=coord.config_switch_dps["41"]["translation_key"],
     )
     assert cfg_sw.is_on is False
     await cfg_sw.async_turn_on()
@@ -326,3 +327,87 @@ def test_coordinator_poll_only_and_failure_callback():
     cb.assert_called_once_with(coord.device_id)
     coord._record_success()
     assert coord.consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_countdown_timer_number_entity_for_socket_and_light():
+    hass = _make_hass()
+    entry = _make_entry(data={CONF_CATEGORY: "cz"}, title="Steckdose")
+    coord = TuyaLampCoordinator(hass, entry)
+    dps = {"1": True, "9": 300}
+    coord._detect_datapoint_layout(dps)
+    coord.data = {"dps": dps}
+    coord.async_send_dps = AsyncMock()
+
+    assert "9" in coord.countdown_dps
+    num = TuyaLocalCountdownNumber(
+        coord,
+        entry,
+        dp_id="9",
+        max_value=coord.countdown_dps["9"]["max_value"],
+    )
+    assert num.native_value == 300.0
+    await num.async_set_native_value(600)
+    coord.async_send_dps.assert_awaited_with({"9": 600})
+
+    # Light countdown on DP 26
+    entry_light = _make_entry(data={CONF_CATEGORY: "dj"}, title="Lampe")
+    coord_light = TuyaLampCoordinator(hass, entry_light)
+    dps_light = {"20": True, "21": "white", "22": 500, "26": 120}
+    coord_light._detect_datapoint_layout(dps_light)
+    assert "26" in coord_light.countdown_dps
+
+
+@pytest.mark.asyncio
+async def test_light_smooth_transition_steps_and_cancels():
+    hass = _make_hass()
+    entry = _make_entry(data={CONF_CATEGORY: "dj"}, title="Deckenlampe")
+    coord = TuyaLampCoordinator(hass, entry)
+    dps = {"20": True, "21": "white", "22": 100, "23": 500}
+    coord._detect_datapoint_layout(dps)
+    coord.data = {"dps": dps}
+    sent = []
+
+    async def fake_send(payload):
+        sent.append(dict(payload))
+        coord.data["dps"].update(payload)
+
+    coord.async_send_dps = fake_send
+
+    light = TuyaLocalLight(coord, entry)
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await light.async_turn_on(brightness=255, transition=1.0)
+        assert light._transition_task is not None
+        await light._transition_task
+
+    assert len(sent) >= 2
+    assert sent[-1]["22"] == 1000
+    assert light.translation_key is None
+
+
+def test_dual_fixture_cct_only_aux_light_and_translation_keys():
+    hass = _make_hass()
+    entry = _make_entry(title="Stehlampe")
+    coord = TuyaLampCoordinator(hass, entry)
+    # Aux reports power 102, brightness 103, cct 104, mode 106, but NO color DP 105
+    dps = {
+        "20": True,
+        "101": True,
+        "21": "white",
+        "22": 800,
+        "102": True,
+        "103": 500,
+        "104": 400,
+        "106": "white",
+    }
+    coord._detect_datapoint_layout(dps)
+    assert coord.has_aux_light is True
+    assert coord.has_aux_brightness is True
+    assert coord.has_aux_color_temp is True
+    assert coord.has_aux_color is False
+
+    main = TuyaLocalLight(coord, entry)
+    aux = TuyaLocalAuxLight(coord, entry)
+    assert main.translation_key == "main_light"
+    assert aux._attr_translation_key == "aux_light"
+

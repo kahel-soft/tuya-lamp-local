@@ -81,6 +81,11 @@ class Platform(StrEnum):
     SWITCH = "switch"
     SENSOR = "sensor"
     SELECT = "select"
+    NUMBER = "number"
+
+
+class UnitOfTime(StrEnum):
+    SECONDS = "s"
 
 
 class UnitOfPower(StrEnum):
@@ -107,6 +112,7 @@ ha_const.UnitOfPower = UnitOfPower
 ha_const.UnitOfElectricPotential = UnitOfElectricPotential
 ha_const.UnitOfElectricCurrent = UnitOfElectricCurrent
 ha_const.UnitOfEnergy = UnitOfEnergy
+ha_const.UnitOfTime = UnitOfTime
 sys.modules["homeassistant.const"] = ha_const
 
 # Mock components
@@ -139,6 +145,7 @@ ha_light.ATTR_COLOR_TEMP_KELVIN = "color_temp_kelvin"
 ha_light.ATTR_EFFECT = "effect"
 ha_light.ATTR_HS_COLOR = "hs_color"
 ha_light.ATTR_RGB_COLOR = "rgb_color"
+ha_light.ATTR_TRANSITION = "transition"
 ha_light.ATTR_WHITE = "white"
 ha_light.EFFECT_OFF = "off"
 sys.modules["homeassistant.components.light"] = ha_light
@@ -181,6 +188,20 @@ sys.modules["homeassistant.components.sensor"] = ha_sensor
 ha_select = MagicMock()
 ha_select.SelectEntity = object
 sys.modules["homeassistant.components.select"] = ha_select
+
+# Number platform
+ha_number = MagicMock()
+
+
+class NumberMode(StrEnum):
+    AUTO = "auto"
+    BOX = "box"
+    SLIDER = "slider"
+
+
+ha_number.NumberEntity = object
+ha_number.NumberMode = NumberMode
+sys.modules["homeassistant.components.number"] = ha_number
 
 # Diagnostics
 ha_diag = MagicMock()
