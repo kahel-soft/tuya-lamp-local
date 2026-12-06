@@ -196,6 +196,34 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
         return default
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Expose structured RGBIC capabilities and live segment/scene state for dashboard cards."""
+        if not self.coordinator.has_rgbic:
+            return None
+        return {
+            "tuya_device_id": self.coordinator.device_id,
+            "rgbic_capabilities": {
+                "paint_dp": self.coordinator.dp_paint,
+                "scene_dp": self.coordinator.dp_dream_scene,
+                "music_dp": self.coordinator.dp_music,
+                "segment_count": self.coordinator.rgbic_segment_count,
+                "pixel_count": self.coordinator.pixel_count,
+                "color_order": self.coordinator.color_order,
+                "paint_version": self.coordinator.rgbic_paint_version,
+            },
+            "rgbic_state": {
+                "mode": self.coordinator.rgbic_mode,
+                "gradient": self.coordinator.rgbic_gradient,
+                "active_scene_id": self.coordinator.rgbic_active_scene_id,
+                "active_scene_colors": list(self.coordinator.rgbic_active_scene_colors),
+                "segments": [
+                    list(seg) if seg is not None else None
+                    for seg in self.coordinator.rgbic_segments
+                ],
+            },
+        }
+
+    @property
     def is_on(self) -> bool:
         """Return True if the main light is on."""
         if not self._dps and self._restored_is_on is not None:

@@ -56,3 +56,331 @@ rescan_device:
       example: "bf1234567890abcdef"
       selector:
         text:
+
+paint_segments:
+  name: Paint RGBIC segments (DP 61)
+  description: Fill, brush, erase, or apply a multi-color combination palette across segments of a local RGBIC light.
+  fields:
+    entity_id:
+      name: Light entity
+      description: Target Tuya light entity ID (e.g. light.gaming_led_couch).
+      required: false
+      example: "light.gaming_led_couch"
+      selector:
+        entity:
+          domain: light
+    device_id:
+      name: Device ID
+      description: Optional Tuya Device ID or Home Assistant Device ID (alternative to entity_id).
+      required: false
+      selector:
+        text:
+    tool:
+      name: Paint tool
+      description: Operation mode (fill, brush, eraser, combination, segments, white).
+      required: false
+      default: "fill"
+      selector:
+        select:
+          options:
+            - fill
+            - brush
+            - eraser
+            - combination
+            - segments
+            - white
+    hs_color:
+      name: HS color
+      description: Hue (0-360) and Saturation (0-100) for fill or brush tools.
+      required: false
+      example: [240, 100]
+      selector:
+        object:
+    brightness_pct:
+      name: Brightness (%)
+      description: Brightness percentage (1-100).
+      required: false
+      default: 100
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+    segments:
+      name: Segments
+      description: List of 1-based segment indices for brush/eraser (e.g. [1, 2, 3]) or full 20-element [h, s, v] array for 'segments' tool.
+      required: false
+      example: [1, 2]
+      selector:
+        object:
+    colors:
+      name: Combination palette colors
+      description: List of 2-8 [h, s] color stops distributed evenly across the strip (used with tool 'combination').
+      required: false
+      example:
+        - [193, 97]
+        - [275, 92]
+        - [320, 95]
+      selector:
+        object:
+    gradient:
+      name: Smooth gradient
+      description: Enable smooth color blending between segments (true) or sharp segment borders (false).
+      required: false
+      selector:
+        boolean:
+
+set_dreamlight_scene:
+  name: Set Dreamlight / DIY scene (DP 51)
+  description: Activate a built-in Dreamlight preset, a saved DIY scene, or a custom animated multi-color scene locally.
+  fields:
+    entity_id:
+      name: Light entity
+      description: Target Tuya light entity ID.
+      required: false
+      example: "light.gaming_led_couch"
+      selector:
+        entity:
+          domain: light
+    device_id:
+      name: Device ID
+      description: Optional Tuya Device ID or Home Assistant Device ID.
+      required: false
+      selector:
+        text:
+    scene_id:
+      name: Scene ID
+      description: Preset ID (e.g. "iceland_blue", "glacier_express", "sea_of_clouds") or saved DIY scene ID.
+      required: false
+      example: "iceland_blue"
+      selector:
+        text:
+    animation:
+      name: Animation mode
+      description: Animation name (static, jump, breathe, twinkle, rainbow, meteor, stack, falling, chase, flowing, marquee, fireworks, strobe, fade) or numeric ID.
+      required: false
+      example: "flowing"
+      selector:
+        text:
+    speed:
+      name: Animation speed
+      description: Speed (1-100).
+      required: false
+      default: 75
+      selector:
+        number:
+          min: 1
+          max: 100
+    brightness_pct:
+      name: Brightness (%)
+      description: Brightness percentage (1-100).
+      required: false
+      default: 100
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+    colors:
+      name: Color stops
+      description: List of 1-8 [hue, saturation] color stops (H 0-360, S 0-100).
+      required: false
+      example:
+        - [193, 97]
+        - [180, 48]
+        - [196, 99]
+      selector:
+        object:
+    expand:
+      name: Expand
+      description: Expand/loop animation across the strip.
+      required: false
+      selector:
+        boolean:
+    segmented:
+      name: Segmented
+      description: Animate per segment instead of whole strip.
+      required: false
+      selector:
+        boolean:
+    direction_reverse:
+      name: Reverse direction
+      description: Reverse animation direction.
+      required: false
+      selector:
+        boolean:
+
+set_music_mode:
+  name: Set local music mode
+  description: Switch the controller to local microphone music mode (DP 21='music', plus DP 52 parameters when supported).
+  fields:
+    entity_id:
+      name: Light entity
+      description: Target Tuya light entity ID.
+      required: false
+      example: "light.gaming_led_couch"
+      selector:
+        entity:
+          domain: light
+    device_id:
+      name: Device ID
+      description: Optional Tuya Device ID or Home Assistant Device ID.
+      required: false
+      selector:
+        text:
+    mode:
+      name: Music rhythm mode
+      description: Rhythm mode (rock, jazz, classic, rolling, energy, spectrum).
+      required: false
+      default: "rock"
+      selector:
+        select:
+          options:
+            - rock
+            - jazz
+            - classic
+            - rolling
+            - energy
+            - spectrum
+    sensitivity:
+      name: Microphone sensitivity
+      description: Sensitivity (1-100).
+      required: false
+      default: 50
+      selector:
+        number:
+          min: 1
+          max: 100
+    speed:
+      name: Speed
+      description: Reaction speed (1-100).
+      required: false
+      default: 50
+      selector:
+        number:
+          min: 1
+          max: 100
+    brightness_pct:
+      name: Brightness (%)
+      description: Brightness percentage (1-100).
+      required: false
+      default: 100
+      selector:
+        number:
+          min: 1
+          max: 100
+    colors:
+      name: Optional color stops
+      description: Optional list of [hue, saturation] stops for music palette.
+      required: false
+      selector:
+        object:
+
+save_diy_scene:
+  name: Save persistent DIY RGBIC scene
+  description: Create or update a custom animated (DP 51) or painted segment (DP 61) DIY scene stored persistently in Home Assistant.
+  response:
+    optional: true
+  fields:
+    id:
+      name: Scene ID (optional)
+      description: Existing DIY scene ID to update, or omit to auto-generate from name.
+      required: false
+      selector:
+        text:
+    name:
+      name: Scene name
+      description: Display name shown in the dashboard card.
+      required: true
+      example: "Cyber Gaming"
+      selector:
+        text:
+    scene_type:
+      name: Scene type
+      description: "'dreamlight' for animated DP 51 scenes or 'segments' for static painted DP 61 snapshots."
+      required: false
+      default: "dreamlight"
+      selector:
+        select:
+          options:
+            - dreamlight
+            - segments
+    entity_id:
+      name: Scope to light entity (optional)
+      description: Optionally restrict this DIY scene to one device; leave empty for all RGBIC lights.
+      required: false
+      selector:
+        entity:
+          domain: light
+    device_id:
+      name: Scope to device ID (optional)
+      required: false
+      selector:
+        text:
+    animation:
+      name: Animation
+      required: false
+      default: "flowing"
+      selector:
+        text:
+    speed:
+      name: Speed
+      required: false
+      default: 75
+      selector:
+        number:
+          min: 1
+          max: 100
+    brightness_pct:
+      name: Brightness (%)
+      required: false
+      default: 100
+      selector:
+        number:
+          min: 1
+          max: 100
+    colors:
+      name: Color stops
+      required: false
+      selector:
+        object:
+    segments:
+      name: Segment colors (for 'segments' type)
+      required: false
+      selector:
+        object:
+    gradient:
+      name: Gradient (for 'segments' type)
+      required: false
+      default: false
+      selector:
+        boolean:
+
+delete_diy_scene:
+  name: Delete DIY RGBIC scene
+  description: Permanently delete a saved DIY scene from Home Assistant storage.
+  fields:
+    id:
+      name: DIY Scene ID
+      description: ID of the DIY scene to delete.
+      required: true
+      selector:
+        text:
+
+get_scenes:
+  name: Get Dreamlight presets and saved DIY scenes
+  description: Return all built-in Dreamlight scene presets and persistently saved DIY scenes (service response).
+  response:
+    optional: false
+  fields:
+    entity_id:
+      name: Filter by light entity (optional)
+      required: false
+      selector:
+        entity:
+          domain: light
+    device_id:
+      name: Filter by device ID (optional)
+      required: false
+      selector:
+        text:

@@ -219,6 +219,9 @@
           "pos": "Positionsanzeige (invertiert)",
           "none": "Aus"
         }
+      },
+      "color_order": {
+        "name": "LED-Farbreihenfolge"
       }
     },
     "number": {
@@ -227,6 +230,9 @@
       },
       "countdown_channel": {
         "name": "Countdown-Timer {channel}"
+      },
+      "pixel_count": {
+        "name": "LED-Pixelanzahl"
       }
     }
   }

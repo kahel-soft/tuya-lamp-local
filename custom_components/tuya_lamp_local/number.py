@@ -42,6 +42,21 @@ async def async_setup_entry(
                         icon=str(meta.get("icon", "mdi:timer-outline")),
                     )
                 )
+        for dp_id, meta in coordinator.config_number_dps.items():
+            uid = f"{coordinator.device_id}_number_{dp_id}"
+            if uid not in known_unique_ids:
+                known_unique_ids.add(uid)
+                new_entities.append(
+                    TuyaLocalConfigNumber(
+                        coordinator=coordinator,
+                        entry=entry,
+                        dp_id=dp_id,
+                        translation_key=str(meta.get("translation_key", meta["key"])),
+                        min_value=int(meta.get("min_value", 1)),
+                        max_value=int(meta.get("max_value", 1000)),
+                        icon=str(meta.get("icon", "mdi:tune")),
+                    )
+                )
         if new_entities:
             async_add_entities(new_entities)
 
@@ -106,3 +121,61 @@ class TuyaLocalCountdownNumber(CoordinatorEntity[TuyaLampCoordinator], NumberEnt
         """Set hardware countdown timer in seconds (0 disables the timer)."""
         seconds = max(0, min(int(self._attr_native_max_value), int(round(value))))
         await self.coordinator.async_send_dps({self.dp_id: seconds})
+
+
+class TuyaLocalConfigNumber(CoordinatorEntity[TuyaLampCoordinator], NumberEntity):
+    """Generic hardware configuration number entity (e.g. RGBIC pixel count)."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_native_step = 1.0
+    _attr_mode = NumberMode.BOX
+
+    def __init__(
+        self,
+        coordinator: TuyaLampCoordinator,
+        entry: ConfigEntry,
+        dp_id: str,
+        translation_key: str,
+        min_value: int = 1,
+        max_value: int = 1000,
+        icon: str = "mdi:tune",
+    ) -> None:
+        """Initialize the config number entity."""
+        super().__init__(coordinator)
+        self.entry = entry
+        self.dp_id = dp_id
+        self._attr_unique_id = f"{coordinator.device_id}_number_{dp_id}"
+        self._attr_translation_key = translation_key
+        self._attr_native_min_value = float(min_value)
+        self._attr_native_max_value = float(max(min_value, max_value))
+        self._attr_icon = icon
+
+        model_type = (
+            "Smart Socket / Plug"
+            if coordinator.is_socket
+            else ("Smart Switch" if coordinator.is_switch else "Smart Lamp")
+        )
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, coordinator.device_id)},
+            name=entry.title or f"Tuya {model_type} {coordinator.device_id[-6:]}",
+            manufacturer="Tuya",
+            model=f"Wi-Fi {model_type} (Protocol {coordinator.protocol_str})",
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        """Return current hardware configuration integer value."""
+        dps = self.coordinator.data.get("dps", {}) if self.coordinator.data else {}
+        val = dps.get(self.dp_id)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        return None
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Write integer configuration value to the device."""
+        clamped = max(
+            int(self._attr_native_min_value),
+            min(int(self._attr_native_max_value), int(round(value))),
+        )
+        await self.coordinator.async_send_dps({self.dp_id: clamped})

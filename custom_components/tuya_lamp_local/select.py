@@ -93,8 +93,14 @@ class TuyaLocalConfigSelect(CoordinatorEntity[TuyaLampCoordinator], SelectEntity
         val = dps.get(self.dp_id)
         if val is None:
             return None
-        s = str(val).strip().lower()
-        return s if s in self._attr_options else None
+        s = str(val).strip()
+        if s in self._attr_options:
+            return s
+        low = s.lower()
+        for opt in self._attr_options:
+            if opt.lower() == low:
+                return opt
+        return None
 
     async def async_select_option(self, option: str) -> None:
         """Send selected option value to the device."""

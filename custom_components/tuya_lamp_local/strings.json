@@ -219,6 +219,9 @@
           "pos": "Indicate Position (Inverted)",
           "none": "Off"
         }
+      },
+      "color_order": {
+        "name": "LED Color Order"
       }
     },
     "number": {
@@ -227,6 +230,9 @@
       },
       "countdown_channel": {
         "name": "Countdown Timer {channel}"
+      },
+      "pixel_count": {
+        "name": "LED Pixel Count"
       }
     }
   }

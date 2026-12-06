@@ -219,6 +219,16 @@ DP_LIGHT_MODE = "40"
 DP_CHILD_LOCK = "41"
 DP_CHILD_LOCK_ALT = "42"
 
+# RGBIC / Dreamcolor Strip DPs (Category "dd")
+DP_RGBIC_STRIP_LENGTH = "47"
+DP_RGBIC_DREAM_SCENE = "51"
+DP_RGBIC_MUSIC = "52"
+DP_RGBIC_PIXEL_COUNT = "53"
+DP_RGBIC_PAINT = "61"
+DP_RGBIC_COLOR_ORDER = "101"
+
+RGB_ORDER_VALUES = ("RGB", "RBG", "GRB", "GBR", "BRG", "BGR")
+
 RELAY_STATUS_VALUES = ("off", "on", "memory")
 LIGHT_MODE_VALUES = ("relay", "pos", "none")
 

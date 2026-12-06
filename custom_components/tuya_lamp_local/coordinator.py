@@ -105,14 +105,35 @@ from .const import (
     DP_MODERN_SCENE,
     DP_POWER,
     DP_RELAY_STATUS,
+    DP_RGBIC_COLOR_ORDER,
+    DP_RGBIC_DREAM_SCENE,
+    DP_RGBIC_MUSIC,
+    DP_RGBIC_PAINT,
+    DP_RGBIC_PIXEL_COUNT,
+    DP_RGBIC_STRIP_LENGTH,
     DP_VOLTAGE,
     LIGHT_MODE_VALUES,
     MODE_COLOUR,
+    MODE_MUSIC,
+    MODE_SCENE,
     MODE_WHITE,
     PROTOCOL_AUTO,
     RELAY_STATUS_VALUES,
+    RGB_ORDER_VALUES,
     encode_hs_color,
     parse_protocol_version,
+    tuya_hex_to_ha_hs,
+)
+from .rgbic import (
+    DEFAULT_SEGMENT_COUNT,
+    DREAMLIGHT_PRESETS,
+    build_combination_segments,
+    decode_dreamlight_scene_dp51,
+    decode_paint_dp61,
+    encode_dreamlight_scene_dp51,
+    encode_music_dp52,
+    encode_paint_dp61,
+    encode_segments_dp61_packets,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -268,8 +289,26 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.switch_dps: dict[str, str] = {}
         self.config_select_dps: dict[str, dict[str, Any]] = {}
         self.config_switch_dps: dict[str, dict[str, Any]] = {}
+        self.config_number_dps: dict[str, dict[str, Any]] = {}
         self.countdown_dps: dict[str, dict[str, Any]] = {}
         self.force_dps: list[int] = list(self.reset_dpids)
+
+        # RGBIC / Dreamcolor layout & live state
+        self.has_rgbic: bool = False
+        self.dp_paint: str | None = None
+        self.dp_dream_scene: str | None = None
+        self.dp_music: str | None = None
+        self.dp_pixel_count: str | None = None
+        self.dp_strip_length: str | None = None
+        self.dp_color_order: str | None = None
+        self.rgbic_paint_version: int = 0
+        self.rgbic_segment_count: int = DEFAULT_SEGMENT_COUNT
+        self.rgbic_gradient: bool = False
+        self.rgbic_mode: str = "solid"
+        self.rgbic_segments: list[list[int] | None] = []
+        self.rgbic_active_scene_id: str | None = None
+        self.rgbic_active_scene_colors: list[list[int]] = []
+        self.rgbic_active_scene_data: dict[str, Any] | None = None
 
         # Socket lock & command coalescing: Tuya devices only allow 1 concurrent connection
         self._lock = asyncio.Lock()
@@ -619,9 +658,10 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if dp_int not in self.force_dps:
                         self.force_dps.append(dp_int)
 
-        # 2. Config select, switch, and countdown DPs
+        # 2. Config select, switch, number, and countdown DPs
         self.config_select_dps = {}
         self.config_switch_dps = {}
+        self.config_number_dps = {}
         self.countdown_dps = {}
 
         # Build lookup from imported datamodel if available
@@ -709,6 +749,33 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "translation_key": "child_lock",
                         "icon": "mdi:human-child",
                     }
+            elif (
+                self.device_type == DEVICE_TYPE_LIGHT
+                and not self.has_aux_light
+                and (dp_id == DP_RGBIC_COLOR_ORDER or dm_code in ("rgb_order", "color_order"))
+                and isinstance(val, str)
+                and val.strip().upper() in RGB_ORDER_VALUES
+            ):
+                self.config_select_dps[dp_id] = {
+                    "key": "color_order",
+                    "translation_key": "color_order",
+                    "icon": "mdi:palette-outline",
+                    "options": list(RGB_ORDER_VALUES),
+                    "case_sensitive": True,
+                }
+            elif (
+                self.device_type == DEVICE_TYPE_LIGHT
+                and (dp_id == DP_RGBIC_PIXEL_COUNT or dm_code == "lightpixel_number_set")
+                and isinstance(val, int)
+                and not isinstance(val, bool)
+            ):
+                self.config_number_dps[dp_id] = {
+                    "key": "pixel_count",
+                    "translation_key": "pixel_count",
+                    "min_value": 1,
+                    "max_value": _extract_int_max(dm_entry, 1000),
+                    "icon": "mdi:led-strip-variant",
+                }
             elif isinstance(val, int) and not isinstance(val, bool):
                 is_light_countdown = self.device_type == DEVICE_TYPE_LIGHT and (
                     dp_id == DP_COUNTDOWN_LIGHT or dm_code.startswith("countdown")
@@ -1004,7 +1071,406 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.has_aux_brightness = True
 
         self._detect_config_and_energy_dps(dps)
+        self._detect_rgbic_layout(dps)
+        self._sync_rgbic_state_from_dps(dps, dps)
         self._initialized = True
+
+    def _detect_rgbic_layout(self, dps: dict[str, Any]) -> None:
+        """Detect RGBIC / Dreamcolor strip capabilities (DP 47, 51, 52, 53, 61, 101)."""
+        dm_by_code: dict[str, str] = {}
+        for item in self.datamodel:
+            if isinstance(item, dict) and item.get("id") is not None:
+                code = str(item.get("name") or item.get("dpCode") or "").strip().lower()
+                if code:
+                    dm_by_code[code] = str(item["id"])
+
+        dp_paint_dm = dm_by_code.get("paint_colour_data")
+        dp_scene_dm = dm_by_code.get("dreamlight_scene_mode")
+        dp_music_dm = dm_by_code.get("dreamlightmic_music_data")
+        dp_pixel_dm = dm_by_code.get("lightpixel_number_set")
+        dp_length_dm = dm_by_code.get("light_length")
+        dp_order_dm = dm_by_code.get("rgb_order") or dm_by_code.get("color_order")
+
+        self.dp_pixel_count = (
+            dp_pixel_dm
+            if dp_pixel_dm
+            else (
+                DP_RGBIC_PIXEL_COUNT
+                if isinstance(dps.get(DP_RGBIC_PIXEL_COUNT), int)
+                and not isinstance(dps.get(DP_RGBIC_PIXEL_COUNT), bool)
+                else None
+            )
+        )
+        self.dp_strip_length = (
+            dp_length_dm
+            if dp_length_dm
+            else (
+                DP_RGBIC_STRIP_LENGTH
+                if isinstance(dps.get(DP_RGBIC_STRIP_LENGTH), int)
+                and not isinstance(dps.get(DP_RGBIC_STRIP_LENGTH), bool)
+                else None
+            )
+        )
+        if dp_order_dm:
+            self.dp_color_order = dp_order_dm
+        elif (
+            not self.has_aux_light
+            and isinstance(dps.get(DP_RGBIC_COLOR_ORDER), str)
+            and str(dps[DP_RGBIC_COLOR_ORDER]).strip().upper() in RGB_ORDER_VALUES
+        ):
+            self.dp_color_order = DP_RGBIC_COLOR_ORDER
+        else:
+            self.dp_color_order = None
+
+        is_rgbic_strip = bool(
+            self.category == "dd"
+            or DP_RGBIC_PAINT in dps
+            or DP_RGBIC_DREAM_SCENE in dps
+            or DP_RGBIC_MUSIC in dps
+            or self.dp_pixel_count is not None
+            or self.dp_strip_length is not None
+            or dp_paint_dm
+            or dp_scene_dm
+            or dp_music_dm
+        )
+
+        if dp_paint_dm:
+            self.dp_paint = dp_paint_dm
+        elif DP_RGBIC_PAINT in dps or is_rgbic_strip:
+            self.dp_paint = DP_RGBIC_PAINT
+        else:
+            self.dp_paint = None
+
+        if dp_scene_dm:
+            self.dp_dream_scene = dp_scene_dm
+        elif DP_RGBIC_DREAM_SCENE in dps or (
+            is_rgbic_strip and (self.dp_pixel_count is not None or self.category == "dd" or DP_RGBIC_PAINT in dps)
+        ):
+            self.dp_dream_scene = DP_RGBIC_DREAM_SCENE
+        else:
+            self.dp_dream_scene = None
+
+        if dp_music_dm:
+            self.dp_music = dp_music_dm
+        elif DP_RGBIC_MUSIC in dps:
+            self.dp_music = DP_RGBIC_MUSIC
+        else:
+            self.dp_music = None
+
+        self.has_rgbic = bool(self.dp_paint or self.dp_dream_scene or self.dp_music)
+
+    def _default_solid_segment(self, merged_dps: dict[str, Any]) -> list[int]:
+        """Derive a fallback [h, s, v_pct] tuple from standard color/white DPs."""
+        mode = str(merged_dps.get(self.dp_mode or "", "") or "")
+        if mode == MODE_WHITE:
+            bright_raw = merged_dps.get(self.dp_brightness or "")
+            if isinstance(bright_raw, (int, float)) and not isinstance(bright_raw, bool):
+                v_pct = max(
+                    1,
+                    min(
+                        100,
+                        int(
+                            round(
+                                (float(bright_raw) - self.brightness_min)
+                                / max(1.0, float(self.brightness_max - self.brightness_min))
+                                * 100.0
+                            )
+                        ),
+                    ),
+                )
+                return [0, 0, v_pct]
+            return [0, 0, 100]
+        if self.dp_color and merged_dps.get(self.dp_color):
+            parsed = tuya_hex_to_ha_hs(str(merged_dps[self.dp_color]))
+            if parsed is not None:
+                (h, s), b_ha = parsed
+                return [
+                    int(round(h)) % 360,
+                    int(round(s)),
+                    max(1, min(100, int(round(b_ha / 2.55)))),
+                ]
+        return [0, 0, 100]
+
+    def _ensure_segment_buffer(self, merged_dps: dict[str, Any]) -> None:
+        """Ensure rgbic_segments matches rgbic_segment_count."""
+        target = max(1, int(self.rgbic_segment_count or DEFAULT_SEGMENT_COUNT))
+        if len(self.rgbic_segments) != target:
+            base = self._default_solid_segment(merged_dps)
+            self.rgbic_segments = [list(base) for _ in range(target)]
+
+    def _sync_rgbic_state_from_dps(
+        self, raw_dps: dict[str, Any], merged_dps: dict[str, Any]
+    ) -> None:
+        """Update cached RGBIC segment, scene, and mode state from incoming DPs."""
+        if not self.has_rgbic:
+            return
+
+        # 1. Decode DP 61 (paint_colour_data)
+        if self.dp_paint and self.dp_paint in raw_dps:
+            decoded = decode_paint_dp61(raw_dps[self.dp_paint])
+            if decoded is not None:
+                self.rgbic_paint_version = int(decoded["version"])
+                seg_count = int(decoded["segment_count"])
+                if seg_count >= 1:
+                    self.rgbic_segment_count = seg_count
+                self.rgbic_gradient = bool(decoded["gradient"])
+                self._ensure_segment_buffer(merged_dps)
+                tool = decoded["tool"]
+                hs = decoded.get("hs")
+                v_pct = decoded.get("brightness_pct")
+                if tool == "fill" and hs is not None and v_pct is not None:
+                    fill_val = [int(hs[0]) % 360, int(hs[1]), int(v_pct)]
+                    self.rgbic_segments = [list(fill_val) for _ in range(self.rgbic_segment_count)]
+                    self.rgbic_mode = "paint"
+                elif tool == "brush" and hs is not None and v_pct is not None:
+                    brush_val = [int(hs[0]) % 360, int(hs[1]), int(v_pct)]
+                    for idx_1 in decoded.get("indices", []):
+                        if 1 <= idx_1 <= self.rgbic_segment_count:
+                            self.rgbic_segments[idx_1 - 1] = list(brush_val)
+                    self.rgbic_mode = "paint"
+                elif tool == "eraser":
+                    for idx_1 in decoded.get("indices", []):
+                        if 1 <= idx_1 <= self.rgbic_segment_count:
+                            self.rgbic_segments[idx_1 - 1] = None
+                    self.rgbic_mode = "paint"
+                elif tool == "white":
+                    base = self._default_solid_segment(merged_dps)
+                    self.rgbic_segments = [list(base) for _ in range(self.rgbic_segment_count)]
+                    self.rgbic_mode = "solid"
+
+        # 2. Decode DP 51 (dreamlight_scene_mode)
+        if self.dp_dream_scene and self.dp_dream_scene in raw_dps:
+            decoded_scene = decode_dreamlight_scene_dp51(raw_dps[self.dp_dream_scene])
+            if decoded_scene is not None:
+                self.rgbic_active_scene_data = decoded_scene
+                self.rgbic_active_scene_colors = list(decoded_scene.get("colors", []))
+                matched_id: str | None = None
+                for preset in DREAMLIGHT_PRESETS:
+                    if preset["scene_id"] == decoded_scene["scene_id"]:
+                        matched_id = preset["id"]
+                        break
+                if matched_id is not None:
+                    self.rgbic_active_scene_id = matched_id
+                elif not self.rgbic_active_scene_id:
+                    self.rgbic_active_scene_id = f"scene_{decoded_scene['scene_id']}"
+
+        # 3. Synchronize mode & solid color updates from standard DPs
+        self._ensure_segment_buffer(merged_dps)
+        current_mode = str(merged_dps.get(self.dp_mode or "", "") or "")
+        if current_mode == MODE_MUSIC:
+            self.rgbic_mode = "music"
+        elif current_mode == MODE_SCENE and self.rgbic_active_scene_data is not None:
+            self.rgbic_mode = "dreamlight_scene"
+        elif current_mode == MODE_WHITE and (not self.dp_paint or self.dp_paint not in raw_dps):
+            base = self._default_solid_segment(merged_dps)
+            self.rgbic_segments = [list(base) for _ in range(self.rgbic_segment_count)]
+            self.rgbic_mode = "solid"
+        elif (
+            current_mode == MODE_COLOUR
+            and self.dp_color
+            and self.dp_color in raw_dps
+            and (not self.dp_paint or self.dp_paint not in raw_dps)
+        ):
+            base = self._default_solid_segment(merged_dps)
+            self.rgbic_segments = [list(base) for _ in range(self.rgbic_segment_count)]
+            self.rgbic_mode = "solid"
+
+    @property
+    def pixel_count(self) -> int | None:
+        """Return reported RGBIC pixel count (DP 53 or DP 47)."""
+        dps = self.data.get("dps", {}) if self.data else {}
+        for dp_id in (self.dp_pixel_count, self.dp_strip_length):
+            if dp_id and isinstance(dps.get(dp_id), int) and not isinstance(dps.get(dp_id), bool):
+                return int(dps[dp_id])
+        return None
+
+    @property
+    def color_order(self) -> str | None:
+        """Return reported RGBIC wire color order (DP 101, e.g. 'BGR')."""
+        dps = self.data.get("dps", {}) if self.data else {}
+        if self.dp_color_order and isinstance(dps.get(self.dp_color_order), str):
+            return str(dps[self.dp_color_order]).strip().upper()
+        return None
+
+    async def async_paint_segments(
+        self,
+        *,
+        tool: str = "fill",
+        hs_color: tuple[float, float] | list[float] | None = None,
+        brightness_pct: int | float | None = None,
+        segments: list[Any] | None = None,
+        colors: list[list[float] | tuple[float, float]] | None = None,
+        gradient: bool | None = None,
+    ) -> None:
+        """Send structured DP 61 paint / brush / eraser / combination commands."""
+        dp_paint = self.dp_paint or DP_RGBIC_PAINT
+        grad = self.rgbic_gradient if gradient is None else bool(gradient)
+        seg_count = max(1, int(self.rgbic_segment_count or DEFAULT_SEGMENT_COUNT))
+        merged = dict(self.data.get("dps", {})) if self.data else {}
+        self._ensure_segment_buffer(merged)
+
+        default_seg = self._default_solid_segment(merged)
+        active_hs = list(hs_color) if hs_color is not None else [default_seg[0], default_seg[1]]
+        active_v = int(round(brightness_pct)) if brightness_pct is not None else default_seg[2]
+        active_v = max(1, min(100, active_v))
+
+        tool_norm = str(tool or "fill").strip().lower()
+        base_header: dict[str, Any] = {self.dp_power: True}
+        if self.dp_master_power:
+            base_header[self.dp_master_power] = True
+        if self.dp_mode:
+            base_header[self.dp_mode] = MODE_COLOUR
+
+        if tool_norm == "combination":
+            palette = colors or [[0, 100], [220, 100]]
+            seg_array = build_combination_segments(
+                palette, brightness_pct=active_v, segment_count=seg_count
+            )
+            packets = encode_segments_dp61_packets(
+                seg_array, gradient=grad, version=self.rgbic_paint_version
+            )
+            for idx, pkt in enumerate(packets):
+                payload = dict(base_header) if idx == 0 else {}
+                payload[dp_paint] = pkt
+                await self.async_send_dps(payload)
+            self.rgbic_segments = seg_array
+            self.rgbic_gradient = grad
+            self.rgbic_mode = "paint"
+            self.async_set_updated_data(self.data)
+            return
+
+        if tool_norm == "segments":
+            raw_segs = list(segments or [])
+            norm_segs: list[list[int] | None] = []
+            for idx_0 in range(seg_count):
+                if idx_0 < len(raw_segs) and raw_segs[idx_0] is not None:
+                    item = raw_segs[idx_0]
+                    norm_segs.append(
+                        [
+                            int(round(float(item[0]))) % 360,
+                            max(0, min(100, int(round(float(item[1]))))),
+                            max(0, min(100, int(round(float(item[2]))))) if len(item) >= 3 else active_v,
+                        ]
+                    )
+                elif idx_0 < len(raw_segs):
+                    norm_segs.append(None)
+                else:
+                    norm_segs.append(list(self.rgbic_segments[idx_0]) if self.rgbic_segments[idx_0] else None)
+            packets = encode_segments_dp61_packets(
+                norm_segs, gradient=grad, version=self.rgbic_paint_version
+            )
+            for idx, pkt in enumerate(packets):
+                payload = dict(base_header) if idx == 0 else {}
+                payload[dp_paint] = pkt
+                await self.async_send_dps(payload)
+            self.rgbic_segments = norm_segs
+            self.rgbic_gradient = grad
+            self.rgbic_mode = "paint"
+            self.async_set_updated_data(self.data)
+            return
+
+        indices = [int(i) for i in (segments or []) if isinstance(i, (int, float))]
+        pkt = encode_paint_dp61(
+            tool=tool_norm,
+            hs_color=(active_hs[0], active_hs[1]),
+            brightness_pct=active_v,
+            segment_indices=indices if tool_norm in ("brush", "eraser") else None,
+            gradient=grad,
+            segment_count=seg_count,
+            version=self.rgbic_paint_version,
+        )
+        payload = dict(base_header)
+        payload[dp_paint] = pkt
+        await self.async_send_dps(payload)
+
+        # Immediately update local segment cache
+        self.rgbic_gradient = grad
+        if tool_norm == "fill":
+            fill_val = [int(round(float(active_hs[0]))) % 360, max(0, min(100, int(round(float(active_hs[1]))))), active_v]
+            self.rgbic_segments = [list(fill_val) for _ in range(seg_count)]
+            self.rgbic_mode = "paint"
+        elif tool_norm == "brush":
+            brush_val = [int(round(float(active_hs[0]))) % 360, max(0, min(100, int(round(float(active_hs[1]))))), active_v]
+            for idx_1 in indices or [1]:
+                if 1 <= idx_1 <= seg_count:
+                    self.rgbic_segments[idx_1 - 1] = list(brush_val)
+            self.rgbic_mode = "paint"
+        elif tool_norm == "eraser":
+            for idx_1 in indices or [1]:
+                if 1 <= idx_1 <= seg_count:
+                    self.rgbic_segments[idx_1 - 1] = None
+            self.rgbic_mode = "paint"
+        self.async_set_updated_data(self.data)
+
+    async def async_set_dreamlight_scene(
+        self,
+        *,
+        scene_id_str: str | None = None,
+        numeric_scene_id: int = 200,
+        animation: int | str = "flowing",
+        speed: int = 75,
+        brightness_pct: int = 100,
+        colors: list[list[float] | tuple[float, float]] | None = None,
+        flags: int | None = None,
+        expand: bool = True,
+        segmented: bool = True,
+        direction_reverse: bool = False,
+    ) -> None:
+        """Activate a dynamic Dreamlight scene via DP 51."""
+        dp_dream = self.dp_dream_scene or DP_RGBIC_DREAM_SCENE
+        b64_payload = encode_dreamlight_scene_dp51(
+            scene_id=numeric_scene_id,
+            animation=animation,
+            speed=speed,
+            brightness_pct=brightness_pct,
+            colors=colors,
+            flags=flags,
+            expand=expand,
+            segmented=segmented,
+            direction_reverse=direction_reverse,
+        )
+        payload: dict[str, Any] = {self.dp_power: True}
+        if self.dp_master_power:
+            payload[self.dp_master_power] = True
+        if self.dp_mode:
+            payload[self.dp_mode] = MODE_SCENE
+        payload[dp_dream] = b64_payload
+        await self.async_send_dps(payload)
+
+        decoded = decode_dreamlight_scene_dp51(b64_payload)
+        self.rgbic_active_scene_data = decoded
+        self.rgbic_active_scene_id = scene_id_str or f"scene_{numeric_scene_id}"
+        self.rgbic_active_scene_colors = list(decoded["colors"]) if decoded else []
+        self.rgbic_mode = "dreamlight_scene"
+        self.async_set_updated_data(self.data)
+
+    async def async_set_music_mode(
+        self,
+        *,
+        mode: int | str = "rock",
+        sensitivity: int = 50,
+        speed: int = 50,
+        brightness_pct: int = 100,
+        colors: list[list[float] | tuple[float, float]] | None = None,
+    ) -> None:
+        """Activate local microphone music sync via DP 21='music' (+ DP 52 if supported)."""
+        payload: dict[str, Any] = {self.dp_power: True}
+        if self.dp_master_power:
+            payload[self.dp_master_power] = True
+        if self.dp_mode:
+            payload[self.dp_mode] = MODE_MUSIC
+        if self.dp_music:
+            payload[self.dp_music] = encode_music_dp52(
+                mode=mode,
+                sensitivity=sensitivity,
+                speed=speed,
+                brightness_pct=brightness_pct,
+                colors=colors,
+                enabled=True,
+            )
+        await self.async_send_dps(payload)
+        self.rgbic_mode = "music"
+        self.async_set_updated_data(self.data)
 
     def _merge_incoming_dps(self, raw_dps: dict[str, Any]) -> dict[str, Any]:
         """Merge incoming DPS into confirmed state and re-detect layout when new keys arrive."""
@@ -1018,6 +1484,8 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._initialized or new_keys or (DP_AUX_POWER in merged_dps and not self.has_aux_light):
             self._known_dp_keys.update(raw_norm.keys())
             self._detect_datapoint_layout(merged_dps)
+        else:
+            self._sync_rgbic_state_from_dps(raw_norm, merged_dps)
 
         return merged_dps
 
