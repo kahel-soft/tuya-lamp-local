@@ -279,8 +279,6 @@ set_music_mode:
 save_diy_scene:
   name: Save persistent DIY RGBIC scene
   description: Create or update a custom animated (DP 51) or painted segment (DP 61) DIY scene stored persistently in Home Assistant.
-  response:
-    optional: true
   fields:
     id:
       name: Scene ID (optional)
@@ -370,8 +368,6 @@ delete_diy_scene:
 get_scenes:
   name: Get Dreamlight presets and saved DIY scenes
   description: Return all built-in Dreamlight scene presets and persistently saved DIY scenes (service response).
-  response:
-    optional: false
   fields:
     entity_id:
       name: Filter by light entity (optional)
