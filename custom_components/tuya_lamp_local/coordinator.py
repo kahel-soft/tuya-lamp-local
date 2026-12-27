@@ -104,6 +104,7 @@ from .const import (
     DP_MODERN_POWER,
     DP_MODERN_SCENE,
     DP_POWER,
+    DP_POWER_MEMORY,
     DP_RELAY_STATUS,
     DP_RGBIC_COLOR_ORDER,
     DP_RGBIC_DREAM_SCENE,
@@ -117,9 +118,12 @@ from .const import (
     MODE_MUSIC,
     MODE_SCENE,
     MODE_WHITE,
+    POWER_MEMORY_VALUES,
+    PROTOCOL_33,
     PROTOCOL_AUTO,
     RELAY_STATUS_VALUES,
     RGB_ORDER_VALUES,
+    decode_power_memory_dp33,
     encode_hs_color,
     parse_protocol_version,
     tuya_hex_to_ha_hs,
@@ -563,26 +567,17 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception as err:
                 _LOGGER.debug("[%s] updatedps(%s) failed: %s", self.device_id, self.force_dps, err)
 
+        last_error: str | None = None
         try:
             data = device.status()
         except Exception as err:
-            try:
-                device.close()
-            except Exception:
-                pass
-            self._device = None
-            raise UpdateFailed(f"Device communication failed ({self.host}): {err}") from err
-
-        if not isinstance(data, dict):
-            try:
-                device.close()
-            except Exception:
-                pass
-            self._device = None
-            raise UpdateFailed(f"Invalid response from Tuya device: {data}")
+            data = None
+            last_error = str(err)
 
         # Zombie-recovery: if status failed on an offline/internet-blocked device and reset_dpids exist
-        if "dps" not in data and (self.reset_dpids or (self.is_switch and self.force_dps)):
+        if (not isinstance(data, dict) or "dps" not in data) and (
+            self.reset_dpids or (self.is_switch and self.force_dps)
+        ):
             recovery_dps = self.reset_dpids or self.force_dps
             _LOGGER.debug("[%s] Attempting zombie recovery via updatedps(%s)", self.device_id, recovery_dps)
             try:
@@ -593,10 +588,22 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception:
                 pass
 
-        if "Error" in data:
-            if self.protocol_configured == PROTOCOL_AUTO:
+        # Auto-probe alternative protocols whenever PROTOCOL_AUTO is configured and the current
+        # protocol failed (including None responses, exceptions, or stuck fallback versions like 3.2)
+        needs_probe = not isinstance(data, dict) or "dps" not in data or "Error" in data
+        if needs_probe and self.protocol_configured == PROTOCOL_AUTO:
+            initial_err = (
+                str(data.get("Error", "")) if isinstance(data, dict) else (last_error or "")
+            )
+            err_code = str(data.get("Err", "")) if isinstance(data, dict) else ""
+            is_unreachable = err_code in ("901", "905") and any(
+                k in initial_err.lower()
+                for k in ("unreachable", "unable to connect", "refused", "timed out", "timeout")
+            )
+            if not is_unreachable:
+                initial_tried = PROTOCOL_33 if self.protocol_str == PROTOCOL_AUTO else self.protocol_str
                 for candidate_proto in AUTO_PROTOCOL_CANDIDATES:
-                    if candidate_proto == self.protocol_str:
+                    if candidate_proto == initial_tried:
                         continue
                     candidate_ver, is_dev22 = parse_protocol_version(candidate_proto)
                     _LOGGER.debug(
@@ -615,12 +622,15 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     device.dev_type = "device22" if is_dev22 else "default"
                     if is_dev22:
                         device.set_dpsUsed({"1": None})
+                    else:
+                        device.set_dpsUsed({})
                     device.set_version(candidate_ver)
                     try:
-                        data = device.status()
-                    except Exception:
+                        probe_data = device.status()
+                    except Exception as probe_err:
+                        last_error = str(probe_err)
                         continue
-                    if isinstance(data, dict) and "dps" in data:
+                    if isinstance(probe_data, dict) and "dps" in probe_data:
                         _LOGGER.info(
                             "Discovered working protocol %s for device %s",
                             candidate_proto,
@@ -628,10 +638,17 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                         self.protocol_str = candidate_proto
                         self.force_device22 = is_dev22
+                        data = probe_data
                         break
+                    if isinstance(probe_data, dict) and "Error" in probe_data:
+                        last_error = str(probe_data["Error"])
 
-        if "dps" not in data:
-            error_msg = data.get("Error", "No DPS data returned")
+        if not isinstance(data, dict) or "dps" not in data:
+            error_msg = (
+                data.get("Error", "No DPS data returned")
+                if isinstance(data, dict)
+                else (last_error or f"Invalid response from Tuya device: {data}")
+            )
             try:
                 device.close()
             except Exception:
@@ -732,6 +749,19 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "icon": "mdi:led-on",
                         "options": options,
                     }
+            elif (
+                (dp_id == DP_POWER_MEMORY or dm_code == "power_memory")
+                and self.device_type == DEVICE_TYPE_LIGHT
+                and isinstance(val, str)
+                and decode_power_memory_dp33(val) is not None
+            ):
+                self.config_select_dps[dp_id] = {
+                    "key": "power_memory",
+                    "translation_key": "power_memory",
+                    "icon": "mdi:power-settings",
+                    "options": list(POWER_MEMORY_VALUES),
+                    "codec": "power_memory_dp33",
+                }
             elif (dp_id == DP_DO_NOT_DISTURB or dm_code == "do_not_disturb") and isinstance(val, bool):
                 if self.device_type == DEVICE_TYPE_LIGHT or dm_code == "do_not_disturb":
                     self.config_switch_dps[dp_id] = {
@@ -1034,11 +1064,6 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.custom_dp_aux_power or DP_AUX_POWER in dps:
             self.has_aux_light = True
             self.dp_aux_power = self.custom_dp_aux_power or DP_AUX_POWER
-            self.dp_aux_brightness = self.custom_dp_aux_brightness or DP_AUX_BRIGHTNESS
-            self.dp_aux_color = self.custom_dp_aux_color or DP_AUX_COLOR
-            self.dp_aux_mode = self.custom_dp_aux_mode or DP_AUX_MODE
-            self.dp_aux_color_temp = self.custom_dp_aux_color_temp or DP_AUX_COLOR_TEMP
-            self.dp_aux_scene = self.custom_dp_aux_scene or DP_AUX_SCENE
 
             has_reported_aux_dps = any(
                 dp in dps
@@ -1049,23 +1074,30 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     DP_AUX_MODE,
                 )
             )
-            self.has_aux_brightness = bool(
+            self.dp_aux_brightness = (
                 self.custom_dp_aux_brightness
-                or (self.dp_aux_brightness and self.dp_aux_brightness in dps)
-                or DP_AUX_BRIGHTNESS in dps
-                or not has_reported_aux_dps
+                or (DP_AUX_BRIGHTNESS if (DP_AUX_BRIGHTNESS in dps or not has_reported_aux_dps) else None)
             )
-            self.has_aux_color = bool(
+            self.dp_aux_color = (
                 self.custom_dp_aux_color
-                or (self.dp_aux_color and self.dp_aux_color in dps)
-                or DP_AUX_COLOR in dps
-                or not has_reported_aux_dps
+                or (DP_AUX_COLOR if (DP_AUX_COLOR in dps or not has_reported_aux_dps) else None)
             )
-            self.has_aux_color_temp = bool(
+            self.dp_aux_mode = (
+                self.custom_dp_aux_mode
+                or (DP_AUX_MODE if (DP_AUX_MODE in dps or not has_reported_aux_dps) else None)
+            )
+            self.dp_aux_color_temp = (
                 self.custom_dp_aux_color_temp
-                or (self.dp_aux_color_temp and self.dp_aux_color_temp in dps)
-                or DP_AUX_COLOR_TEMP in dps
+                or (DP_AUX_COLOR_TEMP if DP_AUX_COLOR_TEMP in dps else None)
             )
+            self.dp_aux_scene = (
+                self.custom_dp_aux_scene
+                or (DP_AUX_SCENE if DP_AUX_SCENE in dps else None)
+            )
+
+            self.has_aux_brightness = bool(self.dp_aux_brightness)
+            self.has_aux_color = bool(self.dp_aux_color)
+            self.has_aux_color_temp = bool(self.dp_aux_color_temp)
 
             if not self.has_aux_brightness and self.has_aux_color:
                 self.has_aux_brightness = True
@@ -1509,7 +1541,16 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._push_running and self._push_task and not self._push_task.done():
             return
         self._push_running = True
-        self._push_task = self.hass.async_create_task(self._async_push_loop())
+        coro = self._async_push_loop()
+        task_name = f"{DOMAIN}_push_{self.device_id}"
+        create_entry_bg = getattr(self.entry, "async_create_background_task", None)
+        create_hass_bg = getattr(self.hass, "async_create_background_task", None)
+        if callable(create_entry_bg):
+            self._push_task = create_entry_bg(self.hass, coro, name=task_name)
+        elif callable(create_hass_bg):
+            self._push_task = create_hass_bg(coro, name=task_name)
+        else:
+            self._push_task = self.hass.async_create_task(coro)
 
     def stop_push(self) -> None:
         """Stop the background local_push task."""

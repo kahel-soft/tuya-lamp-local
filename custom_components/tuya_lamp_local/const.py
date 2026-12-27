@@ -1,6 +1,7 @@
 """Constants and helper calculations for Tuya Local Lamp."""
 from __future__ import annotations
 
+import base64
 import colorsys
 import logging
 import math
@@ -213,11 +214,22 @@ ENERGY_FORCE_DPS = [18, 19, 20]
 # Standard Configuration DPs (EntityCategory.CONFIG)
 DP_COUNTDOWN_SOCKET_1 = "9"
 DP_COUNTDOWN_LIGHT = "26"
+DP_POWER_MEMORY = "33"
 DP_DO_NOT_DISTURB = "34"
 DP_RELAY_STATUS = "38"
 DP_LIGHT_MODE = "40"
 DP_CHILD_LOCK = "41"
 DP_CHILD_LOCK_ALT = "42"
+
+POWER_MEMORY_VALUES = ("initial", "memory", "custom")
+_POWER_MEMORY_BYTE_TO_NAME: dict[int, str] = {
+    0: "initial",
+    1: "memory",
+    2: "custom",
+}
+_POWER_MEMORY_NAME_TO_BYTE: dict[str, int] = {
+    v: k for k, v in _POWER_MEMORY_BYTE_TO_NAME.items()
+}
 
 # RGBIC / Dreamcolor Strip DPs (Category "dd")
 DP_RGBIC_STRIP_LENGTH = "47"
@@ -531,5 +543,39 @@ def ha_kelvin_to_hs(kelvin: int | float) -> tuple[float, float]:
         green = max(0.0, min(255.0, 288.1221695283 * ((temp - 60.0) ** -0.0755148492)))
         blue = 255.0
     return ha_rgb_to_hs((int(round(red)), int(round(green)), int(round(blue))))
+
+
+def decode_power_memory_dp33(raw: Any) -> str | None:
+    """Decode Tuya DP 33 (power_memory) Base64 payload into 'initial', 'memory', or 'custom'."""
+    if not isinstance(raw, str) or len(raw.strip()) < 4:
+        return None
+    try:
+        buf = base64.b64decode(raw.strip(), validate=True)
+    except Exception:
+        return None
+    if len(buf) < 2:
+        return None
+    # Tuya power_memory payload is typically 12 bytes (ver, mode, H, S, V, bright, temp)
+    if buf[0] > 2:
+        return None
+    return _POWER_MEMORY_BYTE_TO_NAME.get(buf[1])
+
+
+def encode_power_memory_dp33(mode: str, existing_b64: Any = None) -> str:
+    """Encode Tuya DP 33 (power_memory) mode while preserving existing color/brightness bytes."""
+    mode_byte = _POWER_MEMORY_NAME_TO_BYTE.get(str(mode or "").strip().lower(), 1)
+    buf: bytearray | None = None
+    if isinstance(existing_b64, str) and len(existing_b64.strip()) >= 4:
+        try:
+            decoded = base64.b64decode(existing_b64.strip(), validate=True)
+            if len(decoded) >= 2:
+                buf = bytearray(decoded)
+        except Exception:
+            buf = None
+    if buf is None:
+        # Default 12-byte structure: ver=0, mode, H=0, S=0, V=0, bright=1000, temp=1000
+        buf = bytearray(b"\x00\x01\x00\x00\x00\x00\x00\x00\x03\xe8\x03\xe8")
+    buf[1] = mode_byte
+    return base64.b64encode(bytes(buf)).decode("ascii")
 
 

@@ -97,7 +97,12 @@ class TuyaDHCPDiscoveryManager:
         self._pending_ids.add(device_id)
 
         if self._scan_task is None or self._scan_task.done():
-            self._scan_task = self._hass.async_create_task(self._async_run_recovery())
+            coro = self._async_run_recovery()
+            create_bg = getattr(self._hass, "async_create_background_task", None)
+            if callable(create_bg):
+                self._scan_task = create_bg(coro, name=f"{DOMAIN}_dhcp_recovery")
+            else:
+                self._scan_task = self._hass.async_create_task(coro)
 
     async def _async_run_recovery(self) -> None:
         """Scan LAN once and verify/update hosts for any queued offline devices."""

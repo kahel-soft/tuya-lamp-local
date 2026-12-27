@@ -1254,14 +1254,17 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
 
         if user_input is not None:
             new_opts = dict(self.config_entry.options)
+            live_dps = coordinator.data.get("dps", {}) if coordinator.data else {}
             if not coordinator.is_switch and coordinator.has_aux_light:
                 new_opts[CONF_DP_AUX_POWER] = coordinator.dp_aux_power
-                if coordinator.dp_aux_brightness:
+                if coordinator.has_aux_brightness and coordinator.dp_aux_brightness:
                     new_opts[CONF_DP_AUX_BRIGHTNESS] = coordinator.dp_aux_brightness
-                if coordinator.dp_aux_color:
+                if coordinator.has_aux_color and coordinator.dp_aux_color:
                     new_opts[CONF_DP_AUX_COLOR] = coordinator.dp_aux_color
-                if coordinator.dp_aux_color_temp:
+                if coordinator.has_aux_color_temp and coordinator.dp_aux_color_temp and coordinator.dp_aux_color_temp in live_dps:
                     new_opts[CONF_DP_AUX_COLOR_TEMP] = coordinator.dp_aux_color_temp
+                elif CONF_DP_AUX_COLOR_TEMP in new_opts and str(new_opts[CONF_DP_AUX_COLOR_TEMP]) not in live_dps:
+                    new_opts.pop(CONF_DP_AUX_COLOR_TEMP, None)
                 if coordinator.dp_aux_mode:
                     new_opts[CONF_DP_AUX_MODE] = coordinator.dp_aux_mode
                 if coordinator.dp_master_power:
@@ -1452,28 +1455,28 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
             CONF_DP_AUX_BRIGHTNESS,
             data.get(
                 CONF_DP_AUX_BRIGHTNESS,
-                coordinator.dp_aux_brightness if coordinator and coordinator.has_aux_light else ("103" if "103" in live_dps else ""),
+                (coordinator.dp_aux_brightness or "") if coordinator and coordinator.has_aux_light else ("103" if "103" in live_dps else ""),
             ),
         )
         current_aux_color = opts.get(
             CONF_DP_AUX_COLOR,
             data.get(
                 CONF_DP_AUX_COLOR,
-                coordinator.dp_aux_color if coordinator and coordinator.has_aux_light else ("105" if "105" in live_dps else ""),
+                (coordinator.dp_aux_color or "") if coordinator and coordinator.has_aux_light else ("105" if "105" in live_dps else ""),
             ),
         )
         current_aux_temp = opts.get(
             CONF_DP_AUX_COLOR_TEMP,
             data.get(
                 CONF_DP_AUX_COLOR_TEMP,
-                coordinator.dp_aux_color_temp if coordinator and coordinator.has_aux_light else ("104" if "104" in live_dps else ""),
+                (coordinator.dp_aux_color_temp or "") if coordinator and coordinator.has_aux_light and coordinator.has_aux_color_temp else ("104" if "104" in live_dps else ""),
             ),
         )
         current_aux_mode = opts.get(
             CONF_DP_AUX_MODE,
             data.get(
                 CONF_DP_AUX_MODE,
-                coordinator.dp_aux_mode if coordinator and coordinator.has_aux_light else ("106" if "106" in live_dps else ""),
+                (coordinator.dp_aux_mode or "") if coordinator and coordinator.has_aux_light else ("106" if "106" in live_dps else ""),
             ),
         )
         current_scene = opts.get(
@@ -1484,7 +1487,7 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
             CONF_DP_AUX_SCENE,
             data.get(
                 CONF_DP_AUX_SCENE,
-                coordinator.dp_aux_scene if coordinator and coordinator.has_aux_light else ("107" if "107" in live_dps else ""),
+                (coordinator.dp_aux_scene or "") if coordinator and coordinator.has_aux_light else ("107" if "107" in live_dps else ""),
             ),
         )
         current_power_scale = float(

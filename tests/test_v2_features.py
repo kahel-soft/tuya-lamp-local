@@ -411,3 +411,134 @@ def test_dual_fixture_cct_only_aux_light_and_translation_keys():
     assert main.translation_key == "main_light"
     assert aux._attr_translation_key == "aux_light"
 
+
+def test_start_push_and_discovery_use_background_task():
+    hass = _make_hass()
+    entry = _make_entry(data={CONF_PROTOCOL_VERSION: "3.3"})
+    coord = TuyaLampCoordinator(hass, entry)
+
+    def _capture_entry_bg(_hass, coro, name=None):
+        coro.close()
+        task = MagicMock()
+        task.done.return_value = False
+        return task
+
+    entry.async_create_background_task = MagicMock(side_effect=_capture_entry_bg)
+    hass.async_create_task = MagicMock()
+
+    coord.start_push()
+    entry.async_create_background_task.assert_called_once()
+    hass.async_create_task.assert_not_called()
+    assert coord.push_running is True
+
+    # Discovery manager must also use hass.async_create_background_task
+    def _capture_hass_bg(coro, name=None):
+        coro.close()
+        task = MagicMock()
+        task.done.return_value = False
+        return task
+
+    hass.async_create_background_task = MagicMock(side_effect=_capture_hass_bg)
+    mgr = TuyaDHCPDiscoveryManager(hass, MagicMock())
+    mgr.notify_device_offline("dev_123")
+    hass.async_create_background_task.assert_called_once()
+    hass.async_create_task.assert_not_called()
+
+
+def test_protocol_auto_recovers_from_none_and_stuck_32():
+    from homeassistant.helpers.update_coordinator import UpdateFailed
+
+    hass = _make_hass()
+    entry = _make_entry(data={CONF_PROTOCOL_VERSION: "auto"}, title="Gaming - LED Couch")
+    coord = TuyaLampCoordinator(hass, entry)
+    # Simulate device stuck on 3.2 where status() returns None
+    coord.protocol_str = "3.2"
+
+    fake_dev = MagicMock()
+    fake_dev.real_local_key = b"0123456789abcdef"
+    fake_dev.socket = None
+    versions_tried = []
+
+    def _set_ver(v):
+        versions_tried.append(v)
+
+    fake_dev.set_version.side_effect = _set_ver
+    # First call (3.2) returns None; next probe (3.3) succeeds with DPS
+    fake_dev.status.side_effect = [None, {"dps": {"20": True, "21": "colour"}}]
+    coord._device = fake_dev
+
+    res = coord._sync_fetch_status()
+    assert res["dps"] == {"20": True, "21": "colour"}
+    assert coord.protocol_str == "3.3"
+    assert 3.3 in versions_tried
+
+    # If ALL candidates return None, must raise UpdateFailed cleanly (never TypeError)
+    coord2 = TuyaLampCoordinator(hass, entry)
+    fake_dev2 = MagicMock()
+    fake_dev2.socket = None
+    fake_dev2.status.return_value = None
+    coord2._device = fake_dev2
+    with pytest.raises(UpdateFailed):
+        coord2._sync_fetch_status()
+
+
+@pytest.mark.asyncio
+async def test_power_memory_dp33_select_roundtrip():
+    hass = _make_hass()
+    entry = _make_entry(data={CONF_CATEGORY: "dj"}, title="Garten - Grilllicht")
+    coord = TuyaLampCoordinator(hass, entry)
+    live_b64 = "AAEAIgNvAiUB/wPo"  # ver=0, mode=1 (memory), H=34, S=879, V=549, B=511, T=1000
+    dps = {"20": False, "21": "white", "22": 1000, "24": "0022036f0225", "33": live_b64}
+    coord._detect_datapoint_layout(dps)
+    coord.data = {"dps": dps}
+    coord.async_send_dps = AsyncMock()
+
+    assert "33" in coord.config_select_dps
+    meta = coord.config_select_dps["33"]
+    assert meta["codec"] == "power_memory_dp33"
+
+    sel = TuyaLocalConfigSelect(
+        coord,
+        entry,
+        dp_id="33",
+        translation_key=meta["translation_key"],
+        options=meta["options"],
+        codec=meta["codec"],
+    )
+    assert sel.current_option == "memory"
+
+    await sel.async_select_option("initial")
+    sent = coord.async_send_dps.call_args.args[0]
+    assert "33" in sent
+    import base64
+
+    orig_bytes = base64.b64decode(live_b64)
+    new_bytes = base64.b64decode(sent["33"])
+    assert new_bytes[0] == orig_bytes[0]
+    assert new_bytes[1] == 0  # initial
+    assert new_bytes[2:] == orig_bytes[2:]  # color/brightness bytes preserved
+
+
+def test_dual_fixture_without_dp104_does_not_default_aux_color_temp():
+    hass = _make_hass()
+    entry = _make_entry(title="Wohnzimmer - Floor lamp 2")
+    coord = TuyaLampCoordinator(hass, entry)
+    dps = {
+        "20": False,
+        "21": "white",
+        "24": "001e032003e8",
+        "101": False,
+        "102": False,
+        "103": 1000,
+        "105": "001e032003e8",
+        "106": "white",
+        "107": "01464601000003e803e800000000",
+    }
+    coord._detect_datapoint_layout(dps)
+    assert coord.has_aux_light is True
+    assert coord.has_aux_color_temp is False
+    assert coord.dp_aux_color_temp is None
+    assert coord.has_aux_brightness is True
+    assert coord.has_aux_color is True
+
+

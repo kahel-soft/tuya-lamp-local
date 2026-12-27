@@ -212,6 +212,14 @@
           "memory": "Last State (Memory)"
         }
       },
+      "power_memory": {
+        "name": "Power-On Behavior",
+        "state": {
+          "initial": "Default (Initial)",
+          "memory": "Last State (Memory)",
+          "custom": "Custom"
+        }
+      },
       "light_mode": {
         "name": "Status LED",
         "state": {

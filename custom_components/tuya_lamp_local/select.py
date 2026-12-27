@@ -12,7 +12,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, decode_power_memory_dp33, encode_power_memory_dp33
 from .coordinator import TuyaLampCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,6 +41,7 @@ async def async_setup_entry(
                         translation_key=meta.get("translation_key", meta["key"]),
                         options=list(meta["options"]),
                         icon=meta.get("icon", "mdi:tune"),
+                        codec=meta.get("codec"),
                     )
                 )
         if new_entities:
@@ -64,11 +65,13 @@ class TuyaLocalConfigSelect(CoordinatorEntity[TuyaLampCoordinator], SelectEntity
         translation_key: str,
         options: list[str],
         icon: str = "mdi:tune",
+        codec: str | None = None,
     ) -> None:
         """Initialize the config select entity."""
         super().__init__(coordinator)
         self.entry = entry
         self.dp_id = dp_id
+        self.codec = codec
         self._attr_unique_id = f"{coordinator.device_id}_select_{dp_id}"
         self._attr_translation_key = translation_key
         self._attr_options = options
@@ -93,6 +96,9 @@ class TuyaLocalConfigSelect(CoordinatorEntity[TuyaLampCoordinator], SelectEntity
         val = dps.get(self.dp_id)
         if val is None:
             return None
+        if self.codec == "power_memory_dp33":
+            decoded = decode_power_memory_dp33(val)
+            return decoded if decoded in self._attr_options else None
         s = str(val).strip()
         if s in self._attr_options:
             return s
@@ -104,4 +110,9 @@ class TuyaLocalConfigSelect(CoordinatorEntity[TuyaLampCoordinator], SelectEntity
 
     async def async_select_option(self, option: str) -> None:
         """Send selected option value to the device."""
+        if self.codec == "power_memory_dp33":
+            dps = self.coordinator.data.get("dps", {}) if self.coordinator.data else {}
+            encoded = encode_power_memory_dp33(option, existing_b64=dps.get(self.dp_id))
+            await self.coordinator.async_send_dps({self.dp_id: encoded})
+            return
         await self.coordinator.async_send_dps({self.dp_id: option})

@@ -212,6 +212,14 @@
           "memory": "Letzter Zustand (Memory)"
         }
       },
+      "power_memory": {
+        "name": "Einschaltverhalten",
+        "state": {
+          "initial": "Standard (Werkseinstellung)",
+          "memory": "Letzter Zustand (Memory)",
+          "custom": "Benutzerdefiniert"
+        }
+      },
       "light_mode": {
         "name": "Status-LED",
         "state": {
