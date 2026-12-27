@@ -440,7 +440,9 @@ def test_start_push_and_discovery_use_background_task():
 
     hass.async_create_background_task = MagicMock(side_effect=_capture_hass_bg)
     mgr = TuyaDHCPDiscoveryManager(hass, MagicMock())
-    mgr.notify_device_offline("dev_123")
+    # Must work even right after system boot when time.monotonic() < RECOVERY_COOLDOWN_SECONDS
+    with patch("custom_components.tuya_lamp_local.discovery.time.monotonic", return_value=12.0):
+        mgr.notify_device_offline("dev_123")
     hass.async_create_background_task.assert_called_once()
     hass.async_create_task.assert_not_called()
 

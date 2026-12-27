@@ -90,8 +90,8 @@ class TuyaDHCPDiscoveryManager:
     def notify_device_offline(self, device_id: str) -> None:
         """Queue a conservative DHCP IP recovery scan for a repeatedly failing device."""
         now = time.monotonic()
-        last = self._last_attempt.get(device_id, 0.0)
-        if now - last < RECOVERY_COOLDOWN_SECONDS:
+        last = self._last_attempt.get(device_id)
+        if last is not None and (now - last) < RECOVERY_COOLDOWN_SECONDS:
             return
         self._last_attempt[device_id] = now
         self._pending_ids.add(device_id)
