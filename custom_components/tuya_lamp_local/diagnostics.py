@@ -79,6 +79,19 @@ def _build_diagnostics(
                 "color_temp_range": [coordinator.color_temp_min, coordinator.color_temp_max],
                 "kelvin_range": [coordinator.min_kelvin, coordinator.max_kelvin],
                 "supports_white_mode": coordinator.supports_white_mode,
+                "is_aurora_lamp": coordinator.is_aurora_lamp,
+                "aurora_layout": {
+                    "dp_aurora_power": coordinator.dp_aurora_power,
+                    "dp_ambient_power": coordinator.dp_ambient_power,
+                    "dp_white_power": coordinator.dp_white_power,
+                    "dp_aurora_mode": coordinator.dp_aurora_mode,
+                    "dp_ambient_mode": coordinator.dp_ambient_mode,
+                    "dp_ambient_color": coordinator.dp_ambient_color,
+                    "dp_aurora_speed": coordinator.dp_aurora_speed,
+                    "dp_aurora_brightness": coordinator.dp_aurora_brightness,
+                }
+                if coordinator.is_aurora_lamp
+                else None,
                 "has_aux_light": coordinator.has_aux_light,
                 "aux_layout": {
                     "dp_aux_power": coordinator.dp_aux_power,

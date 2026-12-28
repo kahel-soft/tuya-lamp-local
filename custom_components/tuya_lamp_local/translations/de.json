@@ -179,6 +179,15 @@
       },
       "aux_light": {
         "name": "Sockel"
+      },
+      "white_light": {
+        "name": "Weißlicht"
+      },
+      "ambient_light": {
+        "name": "Ambient"
+      },
+      "aurora_light": {
+        "name": "Aurora"
       }
     },
     "switch": {
@@ -241,6 +250,9 @@
       },
       "pixel_count": {
         "name": "LED-Pixelanzahl"
+      },
+      "aurora_speed": {
+        "name": "Aurora-Geschwindigkeit"
       }
     }
   }

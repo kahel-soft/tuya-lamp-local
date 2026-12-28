@@ -31,6 +31,10 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
+    AMBIENT_MODES,
+    AMBIENT_MODE_ID_TO_NAME,
+    AURORA_MODES,
+    AURORA_MODE_ID_TO_NAME,
     COLOR_TYPE_RGBHSV_HEX_14,
     COLOR_TYPE_RGB_HEX_6,
     DOMAIN,
@@ -52,6 +56,7 @@ from .const import (
     ha_kelvin_to_tuya,
     ha_rgb_to_hs,
     ha_rgb_to_tuya_hex,
+    safe_int,
     to_bool,
     tuya_brightness_to_ha,
     tuya_hex_14_to_ha_hs,
@@ -94,14 +99,37 @@ async def async_setup_entry(
         """Inspect coordinator data and add newly discovered light entities."""
         new_entities: list[LightEntity] = []
 
-        # 1. Main light entity
+        # 1. Main light entity (or White channel on 3-channel Aurora floor lamps)
         main_uid = f"{coordinator.device_id}_light"
         if main_uid not in known_unique_ids:
             known_unique_ids.add(main_uid)
             new_entities.append(TuyaLocalLight(coordinator, entry))
 
-        # 2. Auxiliary / Secondary light entity (e.g. Sockel / Base)
-        if coordinator.has_aux_light:
+        # 2. 3-Channel Aurora Smart Floor Lamp: Ambient + Aurora entities (clean up any stale _aux)
+        if coordinator.is_aurora_lamp:
+            stale_aux_id = ent_reg.async_get_entity_id(
+                "light", DOMAIN, f"{coordinator.device_id}_aux"
+            )
+            if stale_aux_id:
+                _LOGGER.info(
+                    "Device %s is a 3-channel Aurora lamp; removing stale aux entity %s",
+                    coordinator.device_id,
+                    stale_aux_id,
+                )
+                ent_reg.async_remove(stale_aux_id)
+
+            ambient_uid = f"{coordinator.device_id}_ambient"
+            if ambient_uid not in known_unique_ids:
+                known_unique_ids.add(ambient_uid)
+                new_entities.append(TuyaLocalAuroraAmbientLight(coordinator, entry))
+
+            aurora_uid = f"{coordinator.device_id}_aurora"
+            if aurora_uid not in known_unique_ids:
+                known_unique_ids.add(aurora_uid)
+                new_entities.append(TuyaLocalAuroraEffectLight(coordinator, entry))
+
+        # 3. Auxiliary / Secondary light entity (e.g. Sockel / Base on 2-channel floor lamps)
+        elif coordinator.has_aux_light:
             aux_uid = f"{coordinator.device_id}_aux"
             if aux_uid not in known_unique_ids:
                 known_unique_ids.add(aux_uid)
@@ -158,14 +186,11 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
 
     @property
     def translation_key(self) -> str | None:
-        """Use localized 'Main Light' / 'Hauptlicht' name only on multi-channel fixtures."""
+        """Use localized channel name on multi-channel fixtures; device name on single lights."""
+        if self.coordinator.is_aurora_lamp:
+            return "white_light"
         if self.coordinator.has_aux_light:
             return "main_light"
-        return None
-
-    @property
-    def name(self) -> str | None:
-        """Return None for single lights (device name is used); translated key for dual fixtures."""
         return None
 
     @property
@@ -357,27 +382,26 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
         current_tuya_mode = self._get_dp(self.coordinator.dp_mode, MODE_WHITE)
 
         # In white mode with physical brightness DP: read from brightness DP
-        if current_tuya_mode == MODE_WHITE and self._get_dp(self.coordinator.dp_brightness) is not None:
-            val = self._get_dp(self.coordinator.dp_brightness)
+        bright_num = safe_int(self._get_dp(self.coordinator.dp_brightness))
+        if current_tuya_mode == MODE_WHITE and bright_num is not None:
             return tuya_brightness_to_ha(
-                int(val),
+                bright_num,
                 min_tuya=self.coordinator.brightness_min,
                 max_tuya=self.coordinator.brightness_max,
             )
 
         # In color mode or without separate brightness DP: read from HSV hex
-        if (current_tuya_mode == MODE_COLOUR or not self._get_dp(self.coordinator.dp_brightness)) and self.coordinator.has_color and self.coordinator.color_type != COLOR_TYPE_RGB_HEX_6:
+        if (current_tuya_mode == MODE_COLOUR or bright_num is None) and self.coordinator.has_color and self.coordinator.color_type != COLOR_TYPE_RGB_HEX_6:
             hex_data = str(self._get_dp(self.coordinator.dp_color, ""))
             parsed = tuya_hex_to_ha_hs(hex_data)
             if parsed is not None:
                 _, bright_ha = parsed
                 return bright_ha
 
-        val = self._get_dp(self.coordinator.dp_brightness)
-        if val is None:
+        if bright_num is None:
             return 255 if self.is_on else None
         return tuya_brightness_to_ha(
-            int(val),
+            bright_num,
             min_tuya=self.coordinator.brightness_min,
             max_tuya=self.coordinator.brightness_max,
         )
@@ -388,11 +412,11 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
         if not self.coordinator.has_color_temp:
             return None
 
-        val = self._get_dp(self.coordinator.dp_color_temp)
+        val = safe_int(self._get_dp(self.coordinator.dp_color_temp))
         if val is None:
             return self.coordinator.min_kelvin if self.is_on else None
         return tuya_to_ha_kelvin(
-            int(val),
+            val,
             min_kelvin=self.coordinator.min_kelvin,
             max_kelvin=self.coordinator.max_kelvin,
             min_tuya=self.coordinator.color_temp_min,
@@ -701,10 +725,16 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
                         await self._async_apply_turn_on(brightness=b_val)
                         await asyncio.sleep(interval)
                     payload: dict[str, Any] = {self.coordinator.dp_power: False}
-                    if self.coordinator.dp_master_power and self.coordinator.has_aux_light:
-                        aux_is_on = to_bool(self._get_dp(self.coordinator.dp_aux_power, False))
-                        if not aux_is_on:
-                            payload[self.coordinator.dp_master_power] = False
+                    if self.coordinator.dp_master_power:
+                        if self.coordinator.is_aurora_lamp:
+                            aurora_on = to_bool(self._get_dp(self.coordinator.dp_aurora_power, False))
+                            ambient_on = to_bool(self._get_dp(self.coordinator.dp_ambient_power, False))
+                            if not aurora_on and not ambient_on:
+                                payload[self.coordinator.dp_master_power] = False
+                        elif self.coordinator.has_aux_light:
+                            aux_is_on = to_bool(self._get_dp(self.coordinator.dp_aux_power, False))
+                            if not aux_is_on:
+                                payload[self.coordinator.dp_master_power] = False
                     await self.coordinator.async_send_dps(payload)
                 except asyncio.CancelledError:
                     return
@@ -713,10 +743,16 @@ class TuyaLocalLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, Ligh
             return
 
         payload: dict[str, Any] = {self.coordinator.dp_power: False}
-        if self.coordinator.dp_master_power and self.coordinator.has_aux_light:
-            aux_is_on = to_bool(self._get_dp(self.coordinator.dp_aux_power, False))
-            if not aux_is_on:
-                payload[self.coordinator.dp_master_power] = False
+        if self.coordinator.dp_master_power:
+            if self.coordinator.is_aurora_lamp:
+                aurora_on = to_bool(self._get_dp(self.coordinator.dp_aurora_power, False))
+                ambient_on = to_bool(self._get_dp(self.coordinator.dp_ambient_power, False))
+                if not aurora_on and not ambient_on:
+                    payload[self.coordinator.dp_master_power] = False
+            elif self.coordinator.has_aux_light:
+                aux_is_on = to_bool(self._get_dp(self.coordinator.dp_aux_power, False))
+                if not aux_is_on:
+                    payload[self.coordinator.dp_master_power] = False
         await self.coordinator.async_send_dps(payload)
 
 
@@ -793,7 +829,7 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
         if not self.coordinator.has_aux_color_temp:
             return None
 
-        val = self._get_dp(self.coordinator.dp_aux_color_temp)
+        val = safe_int(self._get_dp(self.coordinator.dp_aux_color_temp))
         if val is None:
             return None
         return tuya_to_ha_kelvin(
@@ -926,28 +962,27 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
         current_mode = self._get_dp(self.coordinator.dp_aux_mode, MODE_WHITE)
 
         # In white mode: read from aux_brightness if present
-        if current_mode == MODE_WHITE and self._get_dp(self.coordinator.dp_aux_brightness) is not None:
-            val = self._get_dp(self.coordinator.dp_aux_brightness)
+        aux_bright_num = safe_int(self._get_dp(self.coordinator.dp_aux_brightness))
+        if current_mode == MODE_WHITE and aux_bright_num is not None:
             return tuya_brightness_to_ha(
-                int(val),
+                aux_bright_num,
                 min_tuya=self.coordinator.aux_brightness_min,
                 max_tuya=self.coordinator.aux_brightness_max,
             )
 
         # In color mode with HSV hex, brightness is encoded in the V component.
         # Also use HSV value if no separate white brightness DP is available.
-        if (current_mode == MODE_COLOUR or not self._get_dp(self.coordinator.dp_aux_brightness)) and self.coordinator.has_aux_color and self.coordinator.color_type != COLOR_TYPE_RGB_HEX_6:
+        if (current_mode == MODE_COLOUR or aux_bright_num is None) and self.coordinator.has_aux_color and self.coordinator.color_type != COLOR_TYPE_RGB_HEX_6:
             hex_data = str(self._get_dp(self.coordinator.dp_aux_color, ""))
             parsed = tuya_hex_to_ha_hs(hex_data)
             if parsed is not None:
                 _, bright_ha = parsed
                 return bright_ha
 
-        val = self._get_dp(self.coordinator.dp_aux_brightness)
-        if val is None:
+        if aux_bright_num is None:
             return 255 if self.is_on else None
         return tuya_brightness_to_ha(
-            val,
+            aux_bright_num,
             min_tuya=self.coordinator.aux_brightness_min,
             max_tuya=self.coordinator.aux_brightness_max,
         )
@@ -1222,5 +1257,268 @@ class TuyaLocalAuxLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, L
         if self.coordinator.dp_master_power:
             main_is_on = to_bool(self._get_dp(self.coordinator.dp_power, False))
             if not main_is_on:
+                payload[self.coordinator.dp_master_power] = False
+        await self.coordinator.async_send_dps(payload)
+
+
+class TuyaLocalAuroraAmbientLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, LightEntity):
+    """Ambient RGB light channel (DP 102 power, DP 24 HSV color+brightness, DP 107 mode) on 3-channel Aurora floor lamps."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "ambient_light"
+    _attr_icon = "mdi:led-strip-variant"
+
+    def __init__(self, coordinator: TuyaLampCoordinator, entry: ConfigEntry) -> None:
+        """Initialize the Ambient light channel."""
+        super().__init__(coordinator)
+        self.entry = entry
+        self._restored_is_on: bool | None = None
+        self._attr_unique_id = f"{coordinator.device_id}_ambient"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, coordinator.device_id)},
+            name=entry.title or f"Tuya Lamp {coordinator.device_id[-6:]}",
+            manufacturer="Tuya",
+            model=f"Wi-Fi Smart Lamp (Protocol {coordinator.protocol_str})",
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Restore previous state until live device data arrives."""
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            self._restored_is_on = last_state.state == STATE_ON
+
+    @property
+    def _dps(self) -> dict[str, Any]:
+        if self.coordinator.data and "dps" in self.coordinator.data:
+            return self.coordinator.data["dps"]
+        return {}
+
+    def _get_dp(self, dp_id: str | None, default: Any = None) -> Any:
+        if not dp_id or not self._dps:
+            return default
+        return self._dps.get(dp_id, default)
+
+    @property
+    def is_on(self) -> bool:
+        if not self._dps and self._restored_is_on is not None:
+            return self._restored_is_on
+        chan_on = to_bool(self._get_dp(self.coordinator.dp_ambient_power, False))
+        if self.coordinator.dp_master_power:
+            return chan_on and to_bool(self._get_dp(self.coordinator.dp_master_power, True))
+        return chan_on
+
+    @property
+    def supported_color_modes(self) -> set[ColorMode]:
+        return {ColorMode.HS}
+
+    @property
+    def color_mode(self) -> ColorMode:
+        return ColorMode.HS
+
+    @property
+    def supported_features(self) -> LightEntityFeature:
+        if self.coordinator.dp_ambient_mode:
+            return LightEntityFeature.EFFECT
+        return LightEntityFeature(0)
+
+    @property
+    def effect_list(self) -> list[str] | None:
+        if not self.coordinator.dp_ambient_mode:
+            return None
+        return [EFFECT_OFF, *AMBIENT_MODES.keys()]
+
+    @property
+    def effect(self) -> str | None:
+        if not self.coordinator.dp_ambient_mode:
+            return None
+        raw = self._get_dp(self.coordinator.dp_ambient_mode)
+        if raw is None:
+            return EFFECT_OFF
+        return AMBIENT_MODE_ID_TO_NAME.get(str(raw).strip(), EFFECT_OFF)
+
+    @property
+    def brightness(self) -> int | None:
+        hex_data = str(self._get_dp(self.coordinator.dp_ambient_color, "")).strip()
+        parsed = tuya_hex_to_ha_hs(hex_data)
+        if parsed is not None:
+            _, bright_ha = parsed
+            return bright_ha
+        return 255 if self.is_on else None
+
+    @property
+    def hs_color(self) -> tuple[float, float] | None:
+        hex_data = str(self._get_dp(self.coordinator.dp_ambient_color, "")).strip()
+        parsed = tuya_hex_to_ha_hs(hex_data)
+        if parsed is not None:
+            hs, _ = parsed
+            return hs
+        return (0.0, 0.0) if self.is_on else None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        dp_power = self.coordinator.dp_ambient_power or "102"
+        payload: dict[str, Any] = {dp_power: True}
+        if self.coordinator.dp_master_power:
+            payload[self.coordinator.dp_master_power] = True
+
+        dp_color = self.coordinator.dp_ambient_color or "24"
+        if ATTR_EFFECT in kwargs and self.coordinator.dp_ambient_mode:
+            req_effect = str(kwargs[ATTR_EFFECT])
+            if req_effect != EFFECT_OFF:
+                mode_id = AMBIENT_MODES.get(req_effect)
+                if mode_id is not None:
+                    payload[self.coordinator.dp_ambient_mode] = mode_id
+            else:
+                hs = self.hs_color or (0.0, 100.0)
+                bright = kwargs.get(ATTR_BRIGHTNESS, self.brightness or 255)
+                payload[dp_color] = encode_hs_color(hs, brightness_ha=bright)
+        elif ATTR_HS_COLOR in kwargs:
+            hs = kwargs[ATTR_HS_COLOR]
+            bright = kwargs.get(ATTR_BRIGHTNESS, self.brightness or 255)
+            payload[dp_color] = encode_hs_color(hs, brightness_ha=bright)
+        elif ATTR_RGB_COLOR in kwargs:
+            hs = ha_rgb_to_hs(kwargs[ATTR_RGB_COLOR])
+            bright = kwargs.get(ATTR_BRIGHTNESS, self.brightness or 255)
+            payload[dp_color] = encode_hs_color(hs, brightness_ha=bright)
+        elif ATTR_BRIGHTNESS in kwargs:
+            hs = self.hs_color or (0.0, 100.0)
+            payload[dp_color] = encode_hs_color(hs, brightness_ha=kwargs[ATTR_BRIGHTNESS])
+
+        await self.coordinator.async_send_dps(payload)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        dp_power = self.coordinator.dp_ambient_power or "102"
+        payload: dict[str, Any] = {dp_power: False}
+        if self.coordinator.dp_master_power:
+            aurora_on = to_bool(self._get_dp(self.coordinator.dp_aurora_power, False))
+            white_on = to_bool(self._get_dp(self.coordinator.dp_white_power, False))
+            if not aurora_on and not white_on:
+                payload[self.coordinator.dp_master_power] = False
+        await self.coordinator.async_send_dps(payload)
+
+
+class TuyaLocalAuroraEffectLight(CoordinatorEntity[TuyaLampCoordinator], RestoreEntity, LightEntity):
+    """Aurora projection light channel (DP 101 power, DP 104 effects, DP 110 brightness) on 3-channel Aurora floor lamps."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "aurora_light"
+    _attr_icon = "mdi:aurora"
+
+    def __init__(self, coordinator: TuyaLampCoordinator, entry: ConfigEntry) -> None:
+        """Initialize the Aurora projection light channel."""
+        super().__init__(coordinator)
+        self.entry = entry
+        self._restored_is_on: bool | None = None
+        self._attr_unique_id = f"{coordinator.device_id}_aurora"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, coordinator.device_id)},
+            name=entry.title or f"Tuya Lamp {coordinator.device_id[-6:]}",
+            manufacturer="Tuya",
+            model=f"Wi-Fi Smart Lamp (Protocol {coordinator.protocol_str})",
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Restore previous state until live device data arrives."""
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None:
+            self._restored_is_on = last_state.state == STATE_ON
+
+    @property
+    def _dps(self) -> dict[str, Any]:
+        if self.coordinator.data and "dps" in self.coordinator.data:
+            return self.coordinator.data["dps"]
+        return {}
+
+    def _get_dp(self, dp_id: str | None, default: Any = None) -> Any:
+        if not dp_id or not self._dps:
+            return default
+        return self._dps.get(dp_id, default)
+
+    @property
+    def is_on(self) -> bool:
+        if not self._dps and self._restored_is_on is not None:
+            return self._restored_is_on
+        chan_on = to_bool(self._get_dp(self.coordinator.dp_aurora_power, False))
+        if self.coordinator.dp_master_power:
+            return chan_on and to_bool(self._get_dp(self.coordinator.dp_master_power, True))
+        return chan_on
+
+    @property
+    def supported_color_modes(self) -> set[ColorMode]:
+        if self.coordinator.has_aurora_brightness:
+            return {ColorMode.BRIGHTNESS}
+        return {ColorMode.ONOFF}
+
+    @property
+    def color_mode(self) -> ColorMode:
+        if self.coordinator.has_aurora_brightness:
+            return ColorMode.BRIGHTNESS
+        return ColorMode.ONOFF
+
+    @property
+    def supported_features(self) -> LightEntityFeature:
+        if self.coordinator.dp_aurora_mode:
+            return LightEntityFeature.EFFECT
+        return LightEntityFeature(0)
+
+    @property
+    def effect_list(self) -> list[str] | None:
+        if not self.coordinator.dp_aurora_mode:
+            return None
+        return list(AURORA_MODES.keys())
+
+    @property
+    def effect(self) -> str | None:
+        if not self.coordinator.dp_aurora_mode:
+            return None
+        raw = self._get_dp(self.coordinator.dp_aurora_mode)
+        if raw is None:
+            return None
+        return AURORA_MODE_ID_TO_NAME.get(str(raw).strip(), str(raw))
+
+    @property
+    def brightness(self) -> int | None:
+        if not self.coordinator.has_aurora_brightness:
+            return None
+        val = safe_int(self._get_dp(self.coordinator.dp_aurora_brightness))
+        if val is None:
+            return 255 if self.is_on else None
+        return tuya_brightness_to_ha(
+            val,
+            min_tuya=self.coordinator.brightness_min,
+            max_tuya=self.coordinator.brightness_max,
+        )
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        dp_power = self.coordinator.dp_aurora_power or "101"
+        payload: dict[str, Any] = {dp_power: True}
+        if self.coordinator.dp_master_power:
+            payload[self.coordinator.dp_master_power] = True
+
+        if ATTR_EFFECT in kwargs and self.coordinator.dp_aurora_mode:
+            req_effect = str(kwargs[ATTR_EFFECT])
+            mode_id = AURORA_MODES.get(req_effect)
+            if mode_id is not None:
+                payload[self.coordinator.dp_aurora_mode] = mode_id
+            elif req_effect.isdigit():
+                payload[self.coordinator.dp_aurora_mode] = req_effect
+
+        if ATTR_BRIGHTNESS in kwargs and self.coordinator.has_aurora_brightness and self.coordinator.dp_aurora_brightness:
+            payload[self.coordinator.dp_aurora_brightness] = ha_brightness_to_tuya(
+                kwargs[ATTR_BRIGHTNESS],
+                min_tuya=self.coordinator.brightness_min,
+                max_tuya=self.coordinator.brightness_max,
+            )
+
+        await self.coordinator.async_send_dps(payload)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        dp_power = self.coordinator.dp_aurora_power or "101"
+        payload: dict[str, Any] = {dp_power: False}
+        if self.coordinator.dp_master_power:
+            ambient_on = to_bool(self._get_dp(self.coordinator.dp_ambient_power, False))
+            white_on = to_bool(self._get_dp(self.coordinator.dp_white_power, False))
+            if not ambient_on and not white_on:
                 payload[self.coordinator.dp_master_power] = False
         await self.coordinator.async_send_dps(payload)

@@ -18,7 +18,7 @@ import voluptuous as vol
 
 from .config_flow import _validate_connection
 from .const import DOMAIN
-from .coordinator import TuyaLampCoordinator
+from .coordinator import TuyaCapabilityStore, TuyaLampCoordinator
 from .discovery import TuyaDHCPDiscoveryManager
 from .rgbic import DREAMLIGHT_PRESETS, DREAMLIGHT_PRESETS_BY_ID, TuyaDiySceneStore
 
@@ -150,7 +150,7 @@ SERVICE_GET_SCENES_SCHEMA = vol.Schema(
     }
 )
 
-_INTERNAL_DATA_KEYS = {"cached_devices", "_discovery", "_stop_unsub", "_diy_scenes"}
+_INTERNAL_DATA_KEYS = {"cached_devices", "_discovery", "_stop_unsub", "_diy_scenes", "_capabilities"}
 
 
 def _iter_coordinators(hass: HomeAssistant) -> list[TuyaLampCoordinator]:
@@ -170,6 +170,16 @@ def _get_diy_store(hass: HomeAssistant) -> TuyaDiySceneStore:
     if not isinstance(store, TuyaDiySceneStore):
         store = TuyaDiySceneStore(hass)
         domain_data["_diy_scenes"] = store
+    return store
+
+
+def _get_capability_store(hass: HomeAssistant) -> TuyaCapabilityStore:
+    """Return or create the domain-level persistent capability cache."""
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    store = domain_data.get("_capabilities")
+    if not isinstance(store, TuyaCapabilityStore):
+        store = TuyaCapabilityStore(hass)
+        domain_data["_capabilities"] = store
     return store
 
 
@@ -457,9 +467,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Tuya Local Direct from a config entry."""
     domain_data = hass.data.setdefault(DOMAIN, {})
 
-    # Pre-load persistent DIY scene store once
+    # Pre-load persistent DIY scene store and capability cache once
     diy_store = _get_diy_store(hass)
     await diy_store.async_load()
+    cap_store = _get_capability_store(hass)
+    await cap_store.async_load()
 
     if "_discovery" not in domain_data:
         discovery_mgr = TuyaDHCPDiscoveryManager(hass, _validate_connection)
@@ -476,7 +488,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         discovery_mgr = domain_data["_discovery"]
 
-    coordinator = TuyaLampCoordinator(hass, entry)
+    coordinator = TuyaLampCoordinator(hass, entry, capability_store=cap_store)
     coordinator.set_rediscovery_callback(discovery_mgr.notify_device_offline)
 
     # Perform initial state query

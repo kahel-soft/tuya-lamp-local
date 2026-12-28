@@ -179,6 +179,15 @@
       },
       "aux_light": {
         "name": "Base Light"
+      },
+      "white_light": {
+        "name": "White Light"
+      },
+      "ambient_light": {
+        "name": "Ambient Light"
+      },
+      "aurora_light": {
+        "name": "Aurora Light"
       }
     },
     "switch": {
@@ -241,6 +250,9 @@
       },
       "pixel_count": {
         "name": "LED Pixel Count"
+      },
+      "aurora_speed": {
+        "name": "Aurora Speed"
       }
     }
   }

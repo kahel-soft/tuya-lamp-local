@@ -1292,9 +1292,16 @@ class TuyaLampOptionsFlowHandler(config_entries.OptionsFlow):
                 sources.append(f"Energy Sensors ({', '.join(energy_found)})")
         else:
             dev_type_str = "Lampe / Lighting"
-            sources = ["Hauptlicht (Main Light)"]
-            if coordinator.has_aux_light:
-                sources.append("Sockel / Base (Zusatzlicht - DP 102/103/105)")
+            if coordinator.is_aurora_lamp:
+                sources = [
+                    "Weißlicht (DP 103/22/23)",
+                    "Ambient (DP 102/24)",
+                    "Aurora (DP 101/104)",
+                ]
+            else:
+                sources = ["Hauptlicht (Main Light)"]
+                if coordinator.has_aux_light:
+                    sources.append("Sockel / Base (Zusatzlicht - DP 102/103/105)")
 
         if coordinator.countdown_dps:
             sources.append(f"Countdown (DP {', '.join(coordinator.countdown_dps.keys())})")

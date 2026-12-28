@@ -204,6 +204,31 @@ DP_AUX_COLOR = "105"
 DP_AUX_MODE = "106"
 DP_AUX_SCENE = "107"
 
+# 3-Channel Aurora / Ambient / White Smart Floor Lamp DPs (category "dd", 101/102/103 all bool)
+DP_AURORA_POWER = "101"
+DP_AMBIENT_POWER = "102"
+DP_WHITE_POWER = "103"
+DP_AURORA_MODE = "104"
+DP_AMBIENT_MODE = "107"
+DP_AURORA_SUBMODE = "108"
+DP_AURORA_SPEED = "109"
+DP_AURORA_BRIGHTNESS = "110"
+
+AURORA_MODES: dict[str, str] = {
+    "Red": "1",
+    "Green": "2",
+    "Blue": "3",
+    "Red & Green": "4",
+    "Red & Blue": "5",
+    "Green & Blue": "6",
+    "Red, Green & Blue 1": "7",
+    "Red, Green & Blue 2": "8",
+}
+AURORA_MODE_ID_TO_NAME: dict[str, str] = {v: k for k, v in AURORA_MODES.items()}
+
+AMBIENT_MODES: dict[str, str] = {f"Ambient Mode {i}": str(i) for i in range(1, 9)}
+AMBIENT_MODE_ID_TO_NAME: dict[str, str] = {v: k for k, v in AMBIENT_MODES.items()}
+
 # Standard Energy Monitoring DPs (Sockets / Power Strips)
 DP_ENERGY = "17"
 DP_CURRENT = "18"
@@ -318,6 +343,16 @@ def to_bool(val: Any, default: bool = False) -> bool:
         if v in ("false", "0", "off", "no", "f", ""):
             return False
     return default
+
+
+def safe_int(val: Any) -> int | None:
+    """Safely convert numeric DP value to int, explicitly rejecting booleans and invalid strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
 
 
 def ha_brightness_to_tuya(

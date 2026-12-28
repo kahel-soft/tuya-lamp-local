@@ -22,10 +22,16 @@ from custom_components.tuya_lamp_local.const import (
     SCENE_LIST_RGBW_1000,
     parse_protocol_version,
 )
-from custom_components.tuya_lamp_local.coordinator import TuyaLampCoordinator
+from custom_components.tuya_lamp_local.coordinator import TuyaCapabilityStore, TuyaLampCoordinator
 from custom_components.tuya_lamp_local.diagnostics import async_get_config_entry_diagnostics
 from custom_components.tuya_lamp_local.discovery import TuyaDHCPDiscoveryManager
-from custom_components.tuya_lamp_local.light import EFFECT_OFF, TuyaLocalAuxLight, TuyaLocalLight
+from custom_components.tuya_lamp_local.light import (
+    EFFECT_OFF,
+    TuyaLocalAuroraAmbientLight,
+    TuyaLocalAuroraEffectLight,
+    TuyaLocalAuxLight,
+    TuyaLocalLight,
+)
 from custom_components.tuya_lamp_local.number import TuyaLocalCountdownNumber
 from custom_components.tuya_lamp_local.select import TuyaLocalConfigSelect
 from custom_components.tuya_lamp_local.sensor import ENERGY_SENSOR_SPECS, TuyaLocalEnergySensor
@@ -542,5 +548,152 @@ def test_dual_fixture_without_dp104_does_not_default_aux_color_temp():
     assert coord.dp_aux_color_temp is None
     assert coord.has_aux_brightness is True
     assert coord.has_aux_color is True
+
+
+@pytest.mark.asyncio
+async def test_aurora_3channel_smart_floor_lamp_full_workflow():
+    from homeassistant.components.light import ColorMode
+
+    hass = _make_hass()
+    entry = _make_entry(
+        data={CONF_CATEGORY: "dd", CONF_PROTOCOL_VERSION: "3.5"},
+        title="Aurora Lampe Couch",
+    )
+    coord = TuyaLampCoordinator(hass, entry)
+    # Live payload captured from Aurora Lampe Couch (.72) + optional DP 110 from (.69)
+    dps = {
+        "20": True,
+        "22": 238,
+        "23": 0,
+        "24": "002B02C803E8",
+        "26": 0,
+        "101": True,
+        "102": True,
+        "103": False,
+        "104": "3",
+        "107": "4",
+        "109": 30,
+        "110": 1000,
+    }
+    coord._detect_datapoint_layout(dps)
+    coord.data = {"dps": dict(dps)}
+    coord.async_send_dps = AsyncMock()
+
+    assert coord.is_aurora_lamp is True
+    assert coord.has_aux_light is False
+    assert coord.has_rgbic is False  # Must NOT fabricate DP 51/52/61 despite category='dd'
+    assert "109" in coord.config_number_dps
+    assert "26" in coord.countdown_dps
+
+    white = TuyaLocalLight(coord, entry)
+    ambient = TuyaLocalAuroraAmbientLight(coord, entry)
+    aurora = TuyaLocalAuroraEffectLight(coord, entry)
+
+    assert white.translation_key == "white_light"
+    assert white.is_on is False
+    assert ColorMode.COLOR_TEMP in white.supported_color_modes
+    assert white.brightness == 59  # 238/1000 -> ~23%
+
+    assert ambient.is_on is True
+    assert ambient.supported_color_modes == {ColorMode.HS}
+    assert ambient.hs_color == (43.0, 71.2)
+    assert ambient.brightness == 255
+    assert ambient.effect == "Ambient Mode 4"
+
+    assert aurora.is_on is True
+    assert aurora.supported_color_modes == {ColorMode.BRIGHTNESS}
+    assert aurora.effect == "Blue"
+    assert "Green & Blue" in (aurora.effect_list or [])
+
+    # Turning on Aurora with new effect sends DP 101 + master DP 20 + DP 104
+    await aurora.async_turn_on(effect="Green & Blue", brightness=128)
+    sent_aurora = coord.async_send_dps.call_args.args[0]
+    assert sent_aurora["101"] is True
+    assert sent_aurora["20"] is True
+    assert sent_aurora["104"] == "6"
+    assert "110" in sent_aurora
+
+    # Turning off Aurora while Ambient is still ON must NOT turn off master DP 20
+    await aurora.async_turn_off()
+    assert coord.async_send_dps.call_args.args[0] == {"101": False}
+
+    # Turning off Ambient when Aurora and White are OFF must also turn off master DP 20
+    coord.data["dps"]["101"] = False
+    coord.data["dps"]["103"] = False
+    await ambient.async_turn_off()
+    assert coord.async_send_dps.call_args.args[0] == {"102": False, "20": False}
+
+    # Turning on Ambient with color sends DP 102 + DP 20 + DP 24
+    await ambient.async_turn_on(hs_color=(240.0, 100.0), brightness=255)
+    sent_amb = coord.async_send_dps.call_args.args[0]
+    assert sent_amb["102"] is True
+    assert sent_amb["20"] is True
+    assert sent_amb["24"] == "00f003e803e8"
+
+
+def test_safe_int_prevents_crash_on_string_or_bool_dps():
+    hass = _make_hass()
+    entry = _make_entry(data={CONF_CATEGORY: "dj"}, title="Faulty DP Test")
+    coord = TuyaLampCoordinator(hass, entry)
+    coord._detect_datapoint_layout({"20": True, "21": "white", "22": 500, "23": 500})
+    # Inject invalid types (bool and non-numeric string) at runtime
+    coord.data = {"dps": {"20": True, "21": "white", "22": False, "23": "invalid"}}
+
+    light = TuyaLocalLight(coord, entry)
+    # Must not raise ValueError or treat False as brightness 0
+    assert light.brightness == 255
+    assert light.color_temp_kelvin == 2700
+
+
+def test_capability_store_persists_rgbic_and_power_memory_across_restart():
+    hass = _make_hass()
+    hass.async_create_background_task = MagicMock(side_effect=lambda coro, name=None: (coro.close(), MagicMock())[1])
+    store = TuyaCapabilityStore(hass)
+    store._loaded = True
+
+    # 1. Dual-channel Leinwand L sees DP 51/52/61 at runtime
+    entry1 = _make_entry(data={CONF_DEVICE_ID: "leinwand_l_id", CONF_CATEGORY: ""}, title="Leinwand L")
+    coord1 = TuyaLampCoordinator(hass, entry1, capability_store=store)
+    coord1._detect_datapoint_layout({
+        "20": True, "21": "white", "24": "001e032003e8",
+        "101": True, "102": False, "103": 1000, "105": "001e032003e8", "106": "white",
+        "51": "AWMAMjIAAABkACBk", "52": "AQEDEGQyAQ==", "61": "AQEAAQAAHgMgA+g=",
+    })
+    assert coord1.has_rgbic is True
+
+    # Simulate HA restart: cold status() omits DP 51/52/61
+    coord1_restarted = TuyaLampCoordinator(hass, entry1, capability_store=store)
+    coord1_restarted._detect_datapoint_layout({
+        "20": True, "21": "white", "24": "001e032003e8",
+        "101": True, "102": False, "103": 1000, "105": "001e032003e8", "106": "white",
+    })
+    assert coord1_restarted.has_rgbic is True
+    assert coord1_restarted.dp_paint == "61"
+    assert coord1_restarted.dp_dream_scene == "51"
+    assert coord1_restarted.dp_music == "52"
+
+    # 2. Ambilight sees DP 33 power_memory, then restarts without DP 33 in cold status()
+    entry2 = _make_entry(data={CONF_DEVICE_ID: "ambilight_id", CONF_CATEGORY: "dj"}, title="Ambilight")
+    coord2 = TuyaLampCoordinator(hass, entry2, capability_store=store)
+    coord2._detect_datapoint_layout({"20": True, "21": "colour", "22": 400, "24": "00b6026c03e8", "33": "AAEA8gF8A+gDogPo"})
+    assert "33" in coord2.config_select_dps
+
+    coord2_restarted = TuyaLampCoordinator(hass, entry2, capability_store=store)
+    coord2_restarted._detect_datapoint_layout({"20": False, "21": "colour", "22": 400, "24": "00b6026c03e8"})
+    assert "33" in coord2_restarted.config_select_dps
+
+
+def test_empty_host_uses_auto_and_caches_resolved_ip():
+    hass = _make_hass()
+    entry = _make_entry(data={CONF_HOST: "", CONF_PROTOCOL_VERSION: "3.5"}, title="Light Bar 2")
+    coord = TuyaLampCoordinator(hass, entry)
+
+    fake_bulb = MagicMock()
+    fake_bulb.address = "192.168.178.145"
+    with patch("custom_components.tuya_lamp_local.coordinator.tinytuya.BulbDevice", return_value=fake_bulb) as mock_cls:
+        coord._get_device()
+        assert mock_cls.call_args.kwargs["address"] == "Auto"
+        assert coord.host == "192.168.178.145"
+
 
 

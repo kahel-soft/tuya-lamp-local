@@ -11,7 +11,9 @@ import time
 from typing import Any, Callable
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+import ipaddress
 import tinytuya
 
 from .const import (
@@ -76,6 +78,12 @@ from .const import (
     DEVICE_TYPE_LIGHT,
     DEVICE_TYPE_SWITCH,
     DOMAIN,
+    DP_AMBIENT_MODE,
+    DP_AMBIENT_POWER,
+    DP_AURORA_BRIGHTNESS,
+    DP_AURORA_MODE,
+    DP_AURORA_POWER,
+    DP_AURORA_SPEED,
     DP_AUX_BRIGHTNESS,
     DP_AUX_COLOR,
     DP_AUX_COLOR_TEMP,
@@ -113,6 +121,7 @@ from .const import (
     DP_RGBIC_PIXEL_COUNT,
     DP_RGBIC_STRIP_LENGTH,
     DP_VOLTAGE,
+    DP_WHITE_POWER,
     LIGHT_MODE_VALUES,
     MODE_COLOUR,
     MODE_MUSIC,
@@ -165,12 +174,89 @@ def _parse_int_list(raw: Any) -> list[int]:
     return result
 
 
+def _is_non_bool_number(val: Any) -> bool:
+    """Return True if val is an int or float and explicitly NOT a bool."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _is_private_ip(addr: Any) -> bool:
+    """Return True if addr is a valid private/link-local LAN IP address."""
+    if not isinstance(addr, str) or not addr.strip():
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(addr.strip())
+        return ip_obj.is_private or ip_obj.is_link_local
+    except ValueError:
+        return False
+
+
+class TuyaCapabilityStore:
+    """Persistent cache of lazily-reported device capabilities (RGBIC DPs, DP 33 power_memory)."""
+
+    STORAGE_VERSION = 1
+    STORAGE_KEY = f"{DOMAIN}.capabilities"
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
+        self._store: Store[dict[str, Any]] = Store(hass, self.STORAGE_VERSION, self.STORAGE_KEY)
+        self._data: dict[str, dict[str, Any]] = {}
+        self._loaded: bool = False
+
+    async def async_load(self) -> None:
+        if self._loaded:
+            return
+        try:
+            raw = await self._store.async_load()
+        except Exception as err:
+            _LOGGER.debug("Failed to load capability cache: %s", err)
+            raw = None
+        if isinstance(raw, dict) and isinstance(raw.get("devices"), dict):
+            self._data = dict(raw["devices"])
+        else:
+            self._data = {}
+        self._loaded = True
+
+    def get(self, device_id: str) -> dict[str, Any]:
+        entry = self._data.get(device_id)
+        return dict(entry) if isinstance(entry, dict) else {}
+
+    def update(self, device_id: str, updates: dict[str, Any]) -> None:
+        if not device_id or not updates:
+            return
+        current = dict(self._data.get(device_id) or {})
+        merged = {**current, **updates}
+        if merged == current:
+            return
+        self._data[device_id] = merged
+        if self._loaded:
+            coro = self._async_save()
+            create_bg = getattr(self._hass, "async_create_background_task", None)
+            if callable(create_bg):
+                create_bg(coro, name=f"{DOMAIN}_cap_save")
+            elif hasattr(self._hass, "async_create_task") and callable(self._hass.async_create_task):
+                self._hass.async_create_task(coro)
+            else:
+                coro.close()
+
+    async def _async_save(self) -> None:
+        try:
+            await self._store.async_save({"devices": self._data})
+        except Exception as err:
+            _LOGGER.debug("Failed to persist capability cache: %s", err)
+
+
 class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Coordinator to manage Tuya device push updates, fallback polling, and command execution."""
 
-    def __init__(self, hass: HomeAssistant, config_entry) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry,
+        capability_store: TuyaCapabilityStore | None = None,
+    ) -> None:
         """Initialize the coordinator."""
         self.entry = config_entry
+        self._capability_store: TuyaCapabilityStore | None = capability_store
 
         # Merge data and options (options take precedence for updates via Web UI)
         opts = config_entry.options or {}
@@ -359,6 +445,18 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.has_aux_color: bool = False
         self.has_aux_color_temp: bool = False
 
+        # 3-Channel Aurora / Ambient / White Smart Floor Lamp layout mapping
+        self.is_aurora_lamp: bool = False
+        self.dp_aurora_power: str | None = None
+        self.dp_ambient_power: str | None = None
+        self.dp_white_power: str | None = None
+        self.dp_aurora_mode: str | None = None
+        self.dp_ambient_mode: str | None = None
+        self.dp_ambient_color: str | None = None
+        self.dp_aurora_speed: str | None = None
+        self.dp_aurora_brightness: str | None = None
+        self.has_aurora_brightness: bool = False
+
         self._initialized: bool = False
 
         super().__init__(
@@ -489,13 +587,18 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             # Use persistent socket unless poll_only is explicitly enabled
             persist = not self.poll_only
+            target_addr = self.host if self.host else "Auto"
             dev = tinytuya.BulbDevice(
                 dev_id=self.device_id,
-                address=self.host,
+                address=target_addr,
                 local_key=self.local_key,
                 version=version_val,
                 persist=persist,
             )
+            # Cache auto-resolved LAN IP in memory so subsequent reconnects avoid UDP scans
+            resolved_addr = getattr(dev, "address", None)
+            if not self.host and _is_private_ip(resolved_addr):
+                self.host = str(resolved_addr).strip()
             dev.set_socketTimeout(2.0)
             dev.set_socketRetryLimit(1)
             dev.set_socketRetryDelay(0.2)
@@ -762,6 +865,20 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "options": list(POWER_MEMORY_VALUES),
                     "codec": "power_memory_dp33",
                 }
+                if self._capability_store is not None:
+                    self._capability_store.update(self.device_id, {"power_memory_dp": dp_id})
+            elif (
+                self.is_aurora_lamp
+                and dp_id == DP_AURORA_SPEED
+                and _is_non_bool_number(val)
+            ):
+                self.config_number_dps[dp_id] = {
+                    "key": "aurora_speed",
+                    "translation_key": "aurora_speed",
+                    "min_value": 0,
+                    "max_value": _extract_int_max(dm_entry, 100),
+                    "icon": "mdi:speedometer",
+                }
             elif (dp_id == DP_DO_NOT_DISTURB or dm_code == "do_not_disturb") and isinstance(val, bool):
                 if self.device_type == DEVICE_TYPE_LIGHT or dm_code == "do_not_disturb":
                     self.config_switch_dps[dp_id] = {
@@ -827,6 +944,23 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "max_value": _extract_int_max(dm_entry, 86400),
                         "icon": "mdi:timer-outline",
                     }
+
+        # Restore lazily-reported DP 33 (power_memory) from capability cache after HA restart
+        if (
+            self.device_type == DEVICE_TYPE_LIGHT
+            and DP_POWER_MEMORY not in self.config_select_dps
+            and self._capability_store is not None
+        ):
+            cached = self._capability_store.get(self.device_id)
+            cached_pm_dp = cached.get("power_memory_dp")
+            if isinstance(cached_pm_dp, str) and cached_pm_dp:
+                self.config_select_dps[cached_pm_dp] = {
+                    "key": "power_memory",
+                    "translation_key": "power_memory",
+                    "icon": "mdi:power-settings",
+                    "options": list(POWER_MEMORY_VALUES),
+                    "codec": "power_memory_dp33",
+                }
 
     def _detect_datapoint_layout(self, dps: dict[str, Any]) -> None:
         """Inspect DPS dictionary to identify device type (Light vs Switch/Socket) and layout."""
@@ -908,15 +1042,31 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
 
         # 2. Main light switch & Master hardware switch (for Light devices)
+        # Detect 3-Channel Aurora / Ambient / White Smart Floor Lamp:
+        # DP 101 (Aurora), DP 102 (Ambient), DP 103 (White) are ALL booleans!
+        # (Whereas dual-channel Leinwand lamps have DP 103 as an integer brightness 10..1000.)
+        is_aurora_3ch = (
+            not self.custom_dp_aux_power
+            and isinstance(dps.get(DP_AURORA_POWER), bool)
+            and isinstance(dps.get(DP_AMBIENT_POWER), bool)
+            and isinstance(dps.get(DP_WHITE_POWER), bool)
+        )
+        self.is_aurora_lamp = is_aurora_3ch
+
         is_dual_fixture = (
-            (DP_MAIN_POWER in dps and DP_AUX_POWER in dps)
-            or (DP_AUX_POWER in dps)
-            or bool(self.custom_dp_aux_power)
+            not is_aurora_3ch
+            and (
+                bool(self.custom_dp_aux_power)
+                or (
+                    DP_AUX_POWER in dps
+                    and isinstance(dps.get(DP_AUX_POWER), bool)
+                )
+            )
         )
 
         # Detect Legacy Type A Lamp (DP 1-5 layout)
         is_type_a = False
-        if not is_dual_fixture:
+        if not is_dual_fixture and not is_aurora_3ch:
             if self.custom_dp_power == DP_LEGACY_POWER:
                 is_type_a = True
             elif DP_LEGACY_POWER in dps and DP_MODERN_POWER not in dps:
@@ -926,7 +1076,49 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif (self.category in CATEGORY_LIGHTS) and (DP_MODERN_POWER not in dps and DP_MAIN_POWER not in dps):
                 is_type_a = True
 
-        if is_type_a:
+        if is_aurora_3ch:
+            # 3-Channel Aurora Smart Floor Lamp:
+            # - Main entity (TuyaLocalLight) = White channel (DP 103 power, DP 22 brightness, DP 23 CCT)
+            # - Ambient entity = DP 102 power, DP 24 HSV color+brightness, DP 107 ambient mode
+            # - Aurora entity  = DP 101 power, DP 104 aurora mode ("1".."8"), DP 110 brightness, DP 109 speed
+            self.has_aux_light = False
+            self.dp_power = DP_WHITE_POWER
+            self.dp_master_power = DP_MODERN_POWER if DP_MODERN_POWER in dps else None
+            self.dp_mode = None
+            self.dp_brightness = (
+                DP_MODERN_BRIGHTNESS if _is_non_bool_number(dps.get(DP_MODERN_BRIGHTNESS)) else None
+            )
+            self.dp_color_temp = (
+                DP_MODERN_COLOR_TEMP if _is_non_bool_number(dps.get(DP_MODERN_COLOR_TEMP)) else None
+            )
+            self.dp_color = None
+            self.dp_scene = None
+            self.has_physical_brightness = bool(self.dp_brightness)
+            self.has_brightness = bool(self.dp_brightness)
+            self.has_color_temp = bool(self.dp_color_temp)
+            self.has_color = False
+
+            self.dp_aurora_power = DP_AURORA_POWER
+            self.dp_ambient_power = DP_AMBIENT_POWER
+            self.dp_white_power = DP_WHITE_POWER
+            self.dp_aurora_mode = (
+                DP_AURORA_MODE if isinstance(dps.get(DP_AURORA_MODE), str) else DP_AURORA_MODE
+            )
+            self.dp_ambient_mode = (
+                DP_AMBIENT_MODE if isinstance(dps.get(DP_AMBIENT_MODE), str) else None
+            )
+            self.dp_ambient_color = (
+                DP_MODERN_COLOR if isinstance(dps.get(DP_MODERN_COLOR), str) else DP_MODERN_COLOR
+            )
+            self.dp_aurora_speed = (
+                DP_AURORA_SPEED if _is_non_bool_number(dps.get(DP_AURORA_SPEED)) else None
+            )
+            self.dp_aurora_brightness = (
+                DP_AURORA_BRIGHTNESS if _is_non_bool_number(dps.get(DP_AURORA_BRIGHTNESS)) else None
+            )
+            self.has_aurora_brightness = bool(self.dp_aurora_brightness)
+
+        elif is_type_a:
             self.dp_power = (
                 self.custom_dp_power
                 if self.custom_dp_power and self.custom_dp_power not in (DP_MODERN_POWER, "auto")
@@ -1061,38 +1253,37 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.has_brightness = True
 
         # 3. Auxiliary / Secondary light detection (Sockel / Base)
-        if self.custom_dp_aux_power or DP_AUX_POWER in dps:
+        if is_dual_fixture and (self.custom_dp_aux_power or DP_AUX_POWER in dps):
             self.has_aux_light = True
             self.dp_aux_power = self.custom_dp_aux_power or DP_AUX_POWER
 
+            has_aux_bright_live = _is_non_bool_number(dps.get(DP_AUX_BRIGHTNESS))
+            has_aux_cct_live = _is_non_bool_number(dps.get(DP_AUX_COLOR_TEMP))
+            has_aux_color_live = isinstance(dps.get(DP_AUX_COLOR), str)
+            has_aux_mode_live = isinstance(dps.get(DP_AUX_MODE), str)
             has_reported_aux_dps = any(
-                dp in dps
-                for dp in (
-                    DP_AUX_BRIGHTNESS,
-                    DP_AUX_COLOR_TEMP,
-                    DP_AUX_COLOR,
-                    DP_AUX_MODE,
-                )
+                (has_aux_bright_live, has_aux_cct_live, has_aux_color_live, has_aux_mode_live)
             )
+
             self.dp_aux_brightness = (
                 self.custom_dp_aux_brightness
-                or (DP_AUX_BRIGHTNESS if (DP_AUX_BRIGHTNESS in dps or not has_reported_aux_dps) else None)
+                or (DP_AUX_BRIGHTNESS if (has_aux_bright_live or not has_reported_aux_dps) else None)
             )
             self.dp_aux_color = (
                 self.custom_dp_aux_color
-                or (DP_AUX_COLOR if (DP_AUX_COLOR in dps or not has_reported_aux_dps) else None)
+                or (DP_AUX_COLOR if (has_aux_color_live or not has_reported_aux_dps) else None)
             )
             self.dp_aux_mode = (
                 self.custom_dp_aux_mode
-                or (DP_AUX_MODE if (DP_AUX_MODE in dps or not has_reported_aux_dps) else None)
+                or (DP_AUX_MODE if (has_aux_mode_live or not has_reported_aux_dps) else None)
             )
             self.dp_aux_color_temp = (
                 self.custom_dp_aux_color_temp
-                or (DP_AUX_COLOR_TEMP if DP_AUX_COLOR_TEMP in dps else None)
+                or (DP_AUX_COLOR_TEMP if has_aux_cct_live else None)
             )
             self.dp_aux_scene = (
                 self.custom_dp_aux_scene
-                or (DP_AUX_SCENE if DP_AUX_SCENE in dps else None)
+                or (DP_AUX_SCENE if isinstance(dps.get(DP_AUX_SCENE), str) and len(str(dps.get(DP_AUX_SCENE))) >= 6 else None)
             )
 
             self.has_aux_brightness = bool(self.dp_aux_brightness)
@@ -1101,6 +1292,8 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             if not self.has_aux_brightness and self.has_aux_color:
                 self.has_aux_brightness = True
+        elif not is_dual_fixture:
+            self.has_aux_light = False
 
         self._detect_config_and_energy_dps(dps)
         self._detect_rgbic_layout(dps)
@@ -1154,9 +1347,15 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             self.dp_color_order = None
 
-        is_rgbic_strip = bool(
-            self.category == "dd"
-            or DP_RGBIC_PAINT in dps
+        cached_caps = (
+            self._capability_store.get(self.device_id)
+            if self._capability_store is not None
+            else {}
+        )
+        cached_rgbic = bool(cached_caps.get("has_rgbic")) and not self.is_aurora_lamp
+
+        has_live_rgbic_dp = bool(
+            DP_RGBIC_PAINT in dps
             or DP_RGBIC_DREAM_SCENE in dps
             or DP_RGBIC_MUSIC in dps
             or self.dp_pixel_count is not None
@@ -1166,19 +1365,32 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             or dp_music_dm
         )
 
+        # 3-channel Aurora lamps share category "dd" but do NOT have DP 51/52/61 unless reported live
+        is_rgbic_strip = bool(
+            has_live_rgbic_dp
+            or cached_rgbic
+            or (self.category == "dd" and not self.is_aurora_lamp)
+        )
+
         if dp_paint_dm:
             self.dp_paint = dp_paint_dm
         elif DP_RGBIC_PAINT in dps or is_rgbic_strip:
-            self.dp_paint = DP_RGBIC_PAINT
+            self.dp_paint = cached_caps.get("dp_paint") or DP_RGBIC_PAINT
         else:
             self.dp_paint = None
 
         if dp_scene_dm:
             self.dp_dream_scene = dp_scene_dm
         elif DP_RGBIC_DREAM_SCENE in dps or (
-            is_rgbic_strip and (self.dp_pixel_count is not None or self.category == "dd" or DP_RGBIC_PAINT in dps)
+            is_rgbic_strip
+            and (
+                self.dp_pixel_count is not None
+                or cached_rgbic
+                or (self.category == "dd" and not self.is_aurora_lamp)
+                or DP_RGBIC_PAINT in dps
+            )
         ):
-            self.dp_dream_scene = DP_RGBIC_DREAM_SCENE
+            self.dp_dream_scene = cached_caps.get("dp_dream_scene") or DP_RGBIC_DREAM_SCENE
         else:
             self.dp_dream_scene = None
 
@@ -1188,16 +1400,29 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             is_rgbic_strip
             and (
                 self.dp_pixel_count is not None
-                or self.category == "dd"
+                or cached_rgbic
+                or (self.category == "dd" and not self.is_aurora_lamp)
                 or DP_RGBIC_PAINT in dps
                 or DP_RGBIC_DREAM_SCENE in dps
             )
         ):
-            self.dp_music = DP_RGBIC_MUSIC
+            self.dp_music = cached_caps.get("dp_music") or DP_RGBIC_MUSIC
         else:
             self.dp_music = None
 
         self.has_rgbic = bool(self.dp_paint or self.dp_dream_scene or self.dp_music)
+
+        # Persist confirmed RGBIC capability so cold HA restarts never drop DP 51/52/61 on dual fixtures
+        if has_live_rgbic_dp and self.has_rgbic and self._capability_store is not None:
+            self._capability_store.update(
+                self.device_id,
+                {
+                    "has_rgbic": True,
+                    "dp_paint": self.dp_paint,
+                    "dp_dream_scene": self.dp_dream_scene,
+                    "dp_music": self.dp_music,
+                },
+            )
 
     def _default_solid_segment(self, merged_dps: dict[str, Any]) -> list[int]:
         """Derive a fallback [h, s, v_pct] tuple from standard color/white DPs."""
