@@ -1184,7 +1184,15 @@ class TuyaLampCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if dp_music_dm:
             self.dp_music = dp_music_dm
-        elif DP_RGBIC_MUSIC in dps:
+        elif DP_RGBIC_MUSIC in dps or (
+            is_rgbic_strip
+            and (
+                self.dp_pixel_count is not None
+                or self.category == "dd"
+                or DP_RGBIC_PAINT in dps
+                or DP_RGBIC_DREAM_SCENE in dps
+            )
+        ):
             self.dp_music = DP_RGBIC_MUSIC
         else:
             self.dp_music = None

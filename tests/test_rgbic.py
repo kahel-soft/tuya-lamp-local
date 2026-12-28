@@ -248,6 +248,7 @@ def test_coordinator_detects_rgbic_strip_and_config_entities():
     assert coord.has_rgbic is True
     assert coord.dp_paint == "61"
     assert coord.dp_dream_scene == "51"
+    assert coord.dp_music == "52"
     assert coord.pixel_count == 150
     assert coord.color_order == "BGR"
     assert "53" in coord.config_number_dps
