@@ -43,16 +43,30 @@ def _is_private_lan_ip(ip_str: str | None) -> bool:
         return False
 
 
-def _sync_active_lan_scan() -> dict[str, dict[str, Any]]:
+def _sync_active_lan_scan(want_ids: list[str] | None = None) -> dict[str, dict[str, Any]]:
     """Run active TinyTuya UDP scan (ports 6666, 6667, and 7000 for v3.4/v3.5)."""
+    found: Any = None
     try:
-        found = tinytuya.deviceScan(verbose=False, poll=False, maxretry=2)
-    except TypeError:
-        try:
-            found = tinytuya.deviceScan(verbose=False, maxretry=2)
-        except Exception as err:
-            _LOGGER.debug("Active LAN scan failed: %s", err)
-            return {}
+        scanner_mod = getattr(tinytuya, "scanner", None)
+        if scanner_mod is None:
+            try:
+                from tinytuya import scanner as scanner_mod  # type: ignore[no-redef]
+            except Exception:
+                scanner_mod = None
+
+        if scanner_mod is not None and callable(getattr(scanner_mod, "devices", None)):
+            found = scanner_mod.devices(
+                verbose=False,
+                scantime=7,
+                color=False,
+                poll=False,
+                wantids=list(want_ids) if want_ids else None,
+            )
+        else:
+            try:
+                found = tinytuya.deviceScan(verbose=False, poll=False, maxretry=6)
+            except TypeError:
+                found = tinytuya.deviceScan(verbose=False, maxretry=6)
     except Exception as err:
         _LOGGER.debug("Active LAN scan failed: %s", err)
         return {}
@@ -114,7 +128,9 @@ class TuyaDHCPDiscoveryManager:
             return
 
         _LOGGER.debug("Running active LAN DHCP recovery scan for %s", sorted(target_ids))
-        lan_by_id = await self._hass.async_add_executor_job(_sync_active_lan_scan)
+        lan_by_id = await self._hass.async_add_executor_job(
+            _sync_active_lan_scan, sorted(target_ids)
+        )
         if not lan_by_id:
             return
 

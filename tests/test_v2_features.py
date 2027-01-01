@@ -696,4 +696,110 @@ def test_empty_host_uses_auto_and_caches_resolved_ip():
         assert coord.host == "192.168.178.145"
 
 
+@pytest.mark.asyncio
+async def test_resolve_devices_ips_probes_v35_and_skips_configured_ips():
+    from custom_components.tuya_lamp_local.config_flow import _async_resolve_devices_ips
+
+    hass = _make_hass()
+    existing = _make_entry(
+        data={CONF_DEVICE_ID: "existing_dev", CONF_HOST: "192.168.178.144"},
+        title="Light Bar 1",
+    )
+    hass.config_entries.async_entries.return_value = [existing]
+
+    devices = [
+        {"id": "new_v35_dev", "key": "1234567890abcdef", "ip": "", "version": "auto"},
+    ]
+
+    probed_calls = []
+
+    def _fake_bulb(dev_id, address, local_key, version):
+        probed_calls.append((address, version))
+        bulb = MagicMock()
+        # Only succeeds on v3.5 at 192.168.178.145 (fails on v3.3!)
+        if address == "192.168.178.145" and version == 3.5:
+            bulb.status.return_value = {"dps": {"20": True}}
+        else:
+            bulb.status.return_value = {"Error": "Wrong protocol"}
+        return bulb
+
+    with (
+        patch(
+            "custom_components.tuya_lamp_local.config_flow._async_scan_subnet_tuya_ports",
+            new=AsyncMock(return_value=["192.168.178.145", "192.168.178.199"]),
+        ) as scan_mock,
+        patch(
+            "custom_components.tuya_lamp_local.config_flow.tinytuya.BulbDevice",
+            side_effect=_fake_bulb,
+        ),
+    ):
+        await _async_resolve_devices_ips(hass, devices, lan_mapping={})
+
+    # Verify already-configured IP 192.168.178.144 was passed in skip_ips
+    assert "192.168.178.144" in scan_mock.call_args.kwargs["skip_ips"]
+    assert devices[0]["ip"] == "192.168.178.145"
+    assert devices[0]["version"] == "3.5"
+
+
+@pytest.mark.asyncio
+async def test_save_cached_devices_preserves_known_ip_and_version():
+    from custom_components.tuya_lamp_local.config_flow import _async_save_cached_devices
+
+    hass = _make_hass()
+    hass.data[DOMAIN]["cached_devices"] = {
+        "dev_1": {
+            "id": "dev_1",
+            "name": "Aurora Lampe Couch",
+            "key": "k1",
+            "ip": "192.168.178.72",
+            "version": "3.5",
+            "datamodel": [{"id": "20", "name": "switch_led"}],
+        }
+    }
+
+    fake_store = MagicMock()
+    fake_store.async_save = AsyncMock()
+    with patch("custom_components.tuya_lamp_local.config_flow.Store", return_value=fake_store):
+        await _async_save_cached_devices(
+            hass,
+            {
+                "dev_1": {
+                    "id": "dev_1",
+                    "name": "Aurora Lampe Couch",
+                    "key": "k1",
+                    "ip": "",
+                    "version": "auto",
+                    "datamodel": [],
+                }
+            },
+        )
+
+    saved = hass.data[DOMAIN]["cached_devices"]["dev_1"]
+    assert saved["ip"] == "192.168.178.72"
+    assert saved["version"] == "3.5"
+    assert saved["datamodel"] == [{"id": "20", "name": "switch_led"}]
+
+
+def test_sync_scan_lan_uses_poll_false_and_wantids():
+    from custom_components.tuya_lamp_local.config_flow import _sync_scan_lan
+
+    fake_scanner = MagicMock()
+    fake_scanner.devices.return_value = {
+        "192.168.178.72": {"gwId": "dev_a", "version": "3.5"},
+        "87.173.37.213": {"gwId": "dev_wan", "version": "3.5"},
+    }
+    with patch("custom_components.tuya_lamp_local.config_flow.tinytuya.scanner", fake_scanner, create=True):
+        mapping = _sync_scan_lan(want_ids=["dev_a"], scantime=7)
+
+    fake_scanner.devices.assert_called_once_with(
+        verbose=False,
+        scantime=7,
+        color=False,
+        poll=False,
+        wantids=["dev_a"],
+    )
+    assert mapping == {"dev_a": {"ip": "192.168.178.72", "version": "3.5"}}
+
+
+
 

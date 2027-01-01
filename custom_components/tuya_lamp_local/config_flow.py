@@ -210,21 +210,38 @@ def _extract_device_ip(item: dict[str, Any]) -> str:
     return ""
 
 
-def _get_single_local_subnet() -> str | None:
-    """Get the primary local LAN subnet prefix (e.g. '192.168.178')."""
+def _is_docker_or_loopback_ip(ip_str: str) -> bool:
+    """Return True if IP belongs to loopback or Docker internal bridge ranges."""
+    return (
+        ip_str.startswith("127.")
+        or ip_str.startswith("169.254.")
+        or ip_str.startswith("172.17.")
+        or ip_str.startswith("172.30.32.")
+    )
+
+
+def _get_single_local_subnet(known_ips: set[str] | None = None) -> str | None:
+    """Get the primary local LAN /24 subnet prefix (e.g. '192.168.178')."""
+    # 1. Prefer subnet from already-discovered / already-configured LAN devices
+    for ip_str in known_ips or ():
+        if _is_private_ip(ip_str) and not _is_docker_or_loopback_ip(ip_str):
+            parts = ip_str.strip().split(".")
+            if len(parts) == 4:
+                return ".".join(parts[:3])
+
+    # 2. Query primary outbound interface IP
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
         local_ip = s.getsockname()[0]
         s.close()
         parts = local_ip.split(".")
-        if len(parts) == 4 and _is_private_ip(local_ip):
-            if not local_ip.startswith("172.") and not local_ip.startswith("127."):
-                return ".".join(parts[:3])
+        if len(parts) == 4 and _is_private_ip(local_ip) and not _is_docker_or_loopback_ip(local_ip):
+            return ".".join(parts[:3])
     except Exception:
         pass
 
-    # Check Linux/HOAS default route
+    # 3. Check Linux/HOAS default route
     if os.path.exists("/proc/net/route"):
         try:
             with open("/proc/net/route", "r") as f:
@@ -233,29 +250,66 @@ def _get_single_local_subnet() -> str | None:
                     if len(fields) >= 3 and fields[1] == "00000000":
                         gw_hex = fields[2]
                         gw_ip = socket.inet_ntoa(bytes.fromhex(gw_hex)[::-1])
-                        if _is_private_ip(gw_ip) and not gw_ip.startswith("172."):
+                        if _is_private_ip(gw_ip) and not _is_docker_or_loopback_ip(gw_ip):
                             return ".".join(gw_ip.split(".")[:3])
         except Exception:
             pass
 
-    return "192.168.178"
+    return None
 
 
-async def _async_scan_subnet_tuya_ports(prefix: str, timeout: float = 0.25) -> list[str]:
-    """Scan local /24 subnet for devices with open TCP port 6668 (Tuya port)."""
+async def _async_scan_subnet_tuya_ports(
+    prefix: str,
+    timeout: float = 0.8,
+    skip_ips: set[str] | None = None,
+    concurrency: int = 64,
+) -> list[str]:
+    """Scan local /24 subnet for unclaimed devices with open TCP port 6668 (Tuya port)."""
+    skip = skip_ips or set()
+    sem = asyncio.Semaphore(max(1, concurrency))
+
     async def _check_ip(ip: str) -> str | None:
-        try:
-            conn = asyncio.open_connection(ip, 6668)
-            _, writer = await asyncio.wait_for(conn, timeout=timeout)
-            writer.close()
-            await writer.wait_closed()
-            return ip
-        except Exception:
+        if ip in skip:
             return None
+        async with sem:
+            writer = None
+            try:
+                conn = asyncio.open_connection(ip, 6668)
+                _, writer = await asyncio.wait_for(conn, timeout=timeout)
+                return ip
+            except Exception:
+                return None
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
 
     tasks = [_check_ip(f"{prefix}.{i}") for i in range(1, 255)]
     results = await asyncio.gather(*tasks)
     return [ip for ip in results if ip]
+
+
+def _collect_configured_lan_ips(hass: HomeAssistant) -> tuple[set[str], dict[str, str]]:
+    """Collect private LAN IPs and device_id -> host map for configured Tuya Local Direct entries."""
+    ips: set[str] = set()
+    by_id: dict[str, str] = {}
+    try:
+        entries = hass.config_entries.async_entries(DOMAIN)
+    except Exception:
+        entries = []
+    for entry in entries or []:
+        opts = getattr(entry, "options", None) or {}
+        data = getattr(entry, "data", None) or {}
+        dev_id = str(data.get(CONF_DEVICE_ID, "") or "").strip()
+        host = str(opts.get(CONF_HOST, data.get(CONF_HOST, "")) or "").strip()
+        if _is_private_ip(host):
+            ips.add(host)
+            if dev_id:
+                by_id[dev_id] = host
+    return ips, by_id
 
 
 async def _async_resolve_devices_ips(
@@ -264,63 +318,134 @@ async def _async_resolve_devices_ips(
     lan_mapping: dict[str, dict[str, Any]],
     user_override_host: str = "",
 ) -> None:
-    """Resolve local LAN IPs for parsed devices quickly and safely."""
+    """Resolve local LAN IPs (and protocol versions) for parsed devices reliably."""
+    claimed_ips, configured_by_id = _collect_configured_lan_ips(hass)
+
     # 1. User override if provided
     if user_override_host and _is_private_ip(user_override_host):
         for dev in devices:
-            if not dev.get("ip"):
+            if not dev.get("ip") or not _is_private_ip(dev.get("ip")):
                 dev["ip"] = user_override_host
 
-    # 2. Map from UDP broadcast scan
+    # 2. Map from UDP broadcast scan (also adopt detected protocol version)
     for dev in devices:
         dev_id = dev["id"]
         if dev_id in lan_mapping:
             lan_ip = lan_mapping[dev_id].get("ip")
             if lan_ip and _is_private_ip(lan_ip):
                 dev["ip"] = lan_ip
+            lan_ver = lan_mapping[dev_id].get("version")
+            if lan_ver and lan_ver != PROTOCOL_AUTO and dev.get("version", PROTOCOL_AUTO) == PROTOCOL_AUTO:
+                dev["version"] = lan_ver
+        elif (not dev.get("ip") or not _is_private_ip(dev.get("ip"))) and dev_id in configured_by_id:
+            dev["ip"] = configured_by_id[dev_id]
 
-    # 3. Check if any device still needs an IP
-    needing_ip = [d for d in devices if not d.get("ip") or not _is_private_ip(d.get("ip"))]
+    # 3. Check if any unconfigured device still needs an IP
+    needing_ip = [
+        d
+        for d in devices
+        if (not d.get("ip") or not _is_private_ip(d.get("ip")))
+        and d["id"] not in configured_by_id
+    ]
     if not needing_ip:
         return
 
-    # 4. Scan subnet ONCE on port 6668 (takes ~0.25s)
-    prefix = _get_single_local_subnet()
+    # Build set of already-claimed IPs (configured entries + UDP scan + already-resolved devices)
+    # so we NEVER disrupt active local_push connections or waste probes on known IPs.
+    for info in lan_mapping.values():
+        lan_ip = info.get("ip")
+        if lan_ip and _is_private_ip(lan_ip):
+            claimed_ips.add(lan_ip)
+    for dev in devices:
+        ip_val = dev.get("ip")
+        if ip_val and _is_private_ip(ip_val):
+            claimed_ips.add(ip_val)
+
+    # 4. Scan subnet ONCE on port 6668 skipping already-claimed IPs
+    prefix = _get_single_local_subnet(known_ips=claimed_ips)
     if not prefix:
         return
 
-    candidates = await _async_scan_subnet_tuya_ports(prefix=prefix, timeout=0.25)
+    candidates = await _async_scan_subnet_tuya_ports(
+        prefix=prefix, timeout=0.8, skip_ips=claimed_ips
+    )
     if not candidates:
         return
 
-    # If only 1 device needs an IP and only 1 candidate was found:
-    if len(needing_ip) == 1 and len(candidates) == 1:
-        needing_ip[0]["ip"] = candidates[0]
-        return
+    # 5. Probe unclaimed port-6668 candidates across ALL common Tuya protocols (3.5, 3.4, 3.3, 3.1)
+    # Never hardcode version=3.3 (which fails on every v3.4 and v3.5 device!).
+    def _probe_single_pair(dev: dict[str, Any], cand_ip: str) -> str | None:
+        dev_id = dev["id"]
+        key = dev["key"]
+        known_ver = str(dev.get("version") or PROTOCOL_AUTO).strip()
+        if known_ver and known_ver != PROTOCOL_AUTO:
+            proto_order = [known_ver] + [p for p in ("3.5", "3.4", "3.3", "3.1") if p != known_ver]
+        else:
+            proto_order = ["3.5", "3.4", "3.3", "3.1"]
 
-    # Multiple candidates: probe quickly in executor with 0.3s timeout
-    def _run_matches() -> dict[str, str]:
-        results: dict[str, str] = {}
-        for dev in needing_ip:
-            dev_id = dev["id"]
-            key = dev["key"]
-            for cand_ip in candidates:
-                try:
-                    d = tinytuya.BulbDevice(dev_id=dev_id, address=cand_ip, local_key=key, version=3.3)
-                    d.set_socketTimeout(0.3)
-                    st = d.status()
-                    if isinstance(st, dict) and "dps" in st:
-                        results[dev_id] = cand_ip
-                        break
-                except Exception:
-                    continue
+        for proto in proto_order:
+            ver_val, is_dev22 = parse_protocol_version(proto)
+            d = None
+            try:
+                d = tinytuya.BulbDevice(
+                    dev_id=dev_id,
+                    address=cand_ip,
+                    local_key=key,
+                    version=ver_val,
+                )
+                d.set_socketTimeout(0.8)
+                d.set_socketRetryLimit(1)
+                d.set_socketRetryDelay(0.1)
+                if is_dev22:
+                    d.dev_type = "device22"
+                    d.set_dpsUsed({"1": None})
+                st = d.status()
+                if isinstance(st, dict) and "dps" in st:
+                    return proto
+            except Exception:
+                continue
+            finally:
+                if d is not None:
+                    try:
+                        d.close()
+                    except Exception:
+                        pass
+        return None
+
+    def _run_matches() -> dict[str, tuple[str, str]]:
+        results: dict[str, tuple[str, str]] = {}
+        remaining_ips = list(candidates)
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(remaining_ips)))) as pool:
+            for dev in needing_ip:
+                if not remaining_ips:
+                    break
+                futures = {
+                    pool.submit(_probe_single_pair, dev, cand_ip): cand_ip
+                    for cand_ip in remaining_ips
+                }
+                matched_ip: str | None = None
+                matched_proto: str | None = None
+                for fut, cand_ip in futures.items():
+                    try:
+                        proto = fut.result()
+                    except Exception:
+                        proto = None
+                    if proto and matched_ip is None:
+                        matched_ip = cand_ip
+                        matched_proto = proto
+                if matched_ip and matched_proto:
+                    results[dev["id"]] = (matched_ip, matched_proto)
+                    remaining_ips.remove(matched_ip)
         return results
 
     matches = await hass.async_add_executor_job(_run_matches)
     for dev in needing_ip:
         if dev["id"] in matches:
-            dev["ip"] = matches[dev["id"]]
-        elif len(candidates) == 1:
+            matched_ip, matched_proto = matches[dev["id"]]
+            dev["ip"] = matched_ip
+            if dev.get("version", PROTOCOL_AUTO) == PROTOCOL_AUTO:
+                dev["version"] = matched_proto
+        elif len(needing_ip) == 1 and len(candidates) == 1:
             dev["ip"] = candidates[0]
 
 
@@ -408,18 +533,51 @@ def _sync_fetch_cloud_devices(
     return res
 
 
-def _sync_scan_lan() -> dict[str, dict[str, Any]]:
-    """Scan local network for Tuya devices via UDP broadcast."""
+def _sync_scan_lan(
+    want_ids: list[str] | None = None,
+    scantime: int = 7,
+) -> dict[str, dict[str, Any]]:
+    """Scan local network for Tuya devices via UDP broadcast (ports 6666, 6667, 7000).
+
+    Uses poll=False (no blocking TCP polls) and scantime >= 7s (> 5s Tuya beacon interval),
+    stopping early as soon as all requested want_ids have responded.
+    """
+    lan_res: Any = None
     try:
-        lan_res = tinytuya.deviceScan(verbose=False, maxretry=2)
+        scanner_mod = getattr(tinytuya, "scanner", None)
+        if scanner_mod is None:
+            try:
+                from tinytuya import scanner as scanner_mod  # type: ignore[no-redef]
+            except Exception:
+                scanner_mod = None
+
+        if scanner_mod is not None and callable(getattr(scanner_mod, "devices", None)):
+            lan_res = scanner_mod.devices(
+                verbose=False,
+                scantime=scantime,
+                color=False,
+                poll=False,
+                wantids=list(want_ids) if want_ids else None,
+            )
+        else:
+            try:
+                lan_res = tinytuya.deviceScan(
+                    verbose=False, maxretry=scantime, color=False, poll=False
+                )
+            except TypeError:
+                lan_res = tinytuya.deviceScan(verbose=False, maxretry=scantime)
+
         mapping: dict[str, dict[str, Any]] = {}
         if isinstance(lan_res, dict):
             for ip, dev in lan_res.items():
-                dev_id = dev.get("gwId") or dev.get("id")
-                if dev_id:
+                if not isinstance(dev, dict):
+                    continue
+                dev_id = str(dev.get("gwId") or dev.get("id") or "").strip()
+                clean_ip = str(ip or "").strip()
+                if dev_id and _is_private_ip(clean_ip):
                     mapping[dev_id] = {
-                        "ip": ip,
-                        "version": str(dev.get("version", "auto")),
+                        "ip": clean_ip,
+                        "version": str(dev.get("version") or PROTOCOL_AUTO),
                     }
         return mapping
     except Exception as err:
@@ -560,10 +718,32 @@ async def _async_get_cached_devices(hass: HomeAssistant) -> dict[str, dict[str, 
 
 
 async def _async_save_cached_devices(hass: HomeAssistant, devices: dict[str, dict[str, Any]]) -> None:
-    """Save discovered Tuya devices into memory and persistent storage."""
+    """Save discovered Tuya devices into memory and persistent storage without clobbering known IPs."""
     hass.data.setdefault(DOMAIN, {})
     cached = hass.data[DOMAIN].setdefault("cached_devices", {})
-    cached.update(devices)
+    for dev_id, new_info in devices.items():
+        if not isinstance(new_info, dict):
+            continue
+        existing = cached.get(dev_id)
+        if isinstance(existing, dict):
+            merged = dict(existing)
+            for k, v in new_info.items():
+                if k == "ip":
+                    if _is_private_ip(v) or not _is_private_ip(existing.get("ip")):
+                        merged[k] = v
+                elif k == "version":
+                    if v and v != PROTOCOL_AUTO:
+                        merged[k] = v
+                    elif not existing.get("version"):
+                        merged[k] = v
+                elif k == "datamodel":
+                    if v:
+                        merged[k] = v
+                elif v not in (None, ""):
+                    merged[k] = v
+            cached[dev_id] = merged
+        else:
+            cached[dev_id] = dict(new_info)
     store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
     await store.async_save(cached)
 
@@ -604,6 +784,21 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             method = user_input.get(CONF_DISCOVERY_METHOD)
             if method == METHOD_CACHED:
+                # Re-scan LAN for any cached unconfigured devices still missing a valid LAN IP
+                missing_ip_devs = [
+                    info
+                    for info in unconfigured_cached.values()
+                    if not _is_private_ip(info.get("ip"))
+                ]
+                if missing_ip_devs:
+                    want_ids = [d["id"] for d in missing_ip_devs if d.get("id")]
+                    lan_mapping = await self.hass.async_add_executor_job(
+                        _sync_scan_lan, want_ids
+                    )
+                    await _async_resolve_devices_ips(
+                        self.hass, list(unconfigured_cached.values()), lan_mapping
+                    )
+                    await _async_save_cached_devices(self.hass, unconfigured_cached)
                 self._discovered_devices = unconfigured_cached
                 return await self.async_step_select_device()
             if method == METHOD_QR_CLOUD:
@@ -686,7 +881,15 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         extract_ip_fn=_extract_device_ip,
                         fetch_datamodels=True,
                     )
-                    lan_mapping = await self.hass.async_add_executor_job(_sync_scan_lan)
+                    current_ids = self._async_current_ids()
+                    want_ids = [
+                        d["id"]
+                        for d in parsed_list
+                        if d["id"] not in current_ids and not _is_private_ip(d.get("ip"))
+                    ]
+                    lan_mapping = await self.hass.async_add_executor_job(
+                        _sync_scan_lan, want_ids or None
+                    )
                     await _async_resolve_devices_ips(self.hass, parsed_list, lan_mapping)
 
                     self._discovered_devices = {}
@@ -748,7 +951,15 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     _fetch_from_tuya_local_key_server, server_url
                 )
 
-                lan_mapping = await self.hass.async_add_executor_job(_sync_scan_lan)
+                current_ids = self._async_current_ids()
+                want_ids = [
+                    d["id"]
+                    for d in parsed_list
+                    if d["id"] not in current_ids and not _is_private_ip(d.get("ip"))
+                ]
+                lan_mapping = await self.hass.async_add_executor_job(
+                    _sync_scan_lan, want_ids or None
+                )
                 await _async_resolve_devices_ips(self.hass, parsed_list, lan_mapping)
 
                 self._discovered_devices = {}
@@ -796,7 +1007,16 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 try:
                     parsed_list = _parse_devices_json(raw_json)
-                    lan_mapping = await self.hass.async_add_executor_job(_sync_scan_lan)
+                    want_ids = [
+                        d["id"]
+                        for d in parsed_list
+                        if not _is_private_ip(d.get("ip"))
+                    ]
+                    lan_mapping = (
+                        await self.hass.async_add_executor_job(_sync_scan_lan, want_ids)
+                        if want_ids and not _is_private_ip(user_host)
+                        else {}
+                    )
                     await _async_resolve_devices_ips(
                         self.hass, parsed_list, lan_mapping, user_override_host=user_host
                     )
@@ -851,7 +1071,16 @@ class TuyaLampConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
 
                 # 2. Scan local LAN to match local IPs
-                lan_mapping = await self.hass.async_add_executor_job(_sync_scan_lan)
+                current_ids = self._async_current_ids()
+                want_ids = [
+                    str(dev.get("id") or dev.get("gwId") or "")
+                    for dev in cloud_devices
+                    if str(dev.get("id") or dev.get("gwId") or "") not in current_ids
+                    and not _is_private_ip(_extract_device_ip(dev))
+                ]
+                lan_mapping = await self.hass.async_add_executor_job(
+                    _sync_scan_lan, want_ids or None
+                )
 
                 parsed_list: list[dict[str, Any]] = []
                 for dev in cloud_devices:
